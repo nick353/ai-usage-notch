@@ -122,7 +122,13 @@ local function targetScreen()
   return hs.screen.primaryScreen()
 end
 
-local function screenFrame() return targetScreen():fullFrame() end
+local cachedScreenFrame = nil
+local function screenFrame()
+  if not cachedScreenFrame then
+    cachedScreenFrame = targetScreen():fullFrame()
+  end
+  return cachedScreenFrame
+end
 
 local function centerY(f, T)
   return clamp(f.y + f.h * yfrac, f.y + 30 + T / 2, f.y + f.h - 8 - T / 2)
@@ -448,6 +454,7 @@ local function snap()
   savedScreenUUID = scr:getUUID()
   hs.settings.set("aiusage.screen", savedScreenUUID)
   local f = scr:fullFrame()
+  cachedScreenFrame = f
   side = (float.x < f.x + f.w / 2) and "left" or "right"
   yfrac = clamp((float.y - f.y) / f.h, 0.08, 0.92)
   hs.settings.set("aiusage.side", side)
@@ -880,10 +887,14 @@ setMotionRunning = function(on)
   end
 end
 
-local edgeWatch = hs.timer.doEvery(1 / 20, function()
+-- 普段のCPU消費を抑えるため 0.15秒間隔＋マウス静止時は早期リターン＋画面サイズをキャッシュ
+local lastMx, lastMy = nil, nil
+local edgeWatch = hs.timer.doEvery(0.15, function()
   if mode ~= "docked" or press then return end
-  local f = screenFrame()
   local m = hs.mouse.absolutePosition()
+  if not hovering and m.x == lastMx and m.y == lastMy then return end
+  lastMx, lastMy = m.x, m.y
+  local f = screenFrame()
   if hovering then
     -- 外かどうかは「開ききった形」＋内側に広いゆとりで見る。開く途中の細い形で見ると、
     -- ボタンへ指を動かす途中で外と見て閉じていた（2026-11-19 オーナー「押そうとしたら引っ込むのが早すぎる」）
@@ -913,7 +924,10 @@ local edgeWatch = hs.timer.doEvery(1 / 20, function()
   end
 end)
 
-local screenWatch = hs.screen.watcher.new(function() if mode == "docked" then draw() end end):start()
+local screenWatch = hs.screen.watcher.new(function()
+  cachedScreenFrame = nil
+  if mode == "docked" then draw() end
+end):start()
 local autoRefresh = hs.timer.doEvery(REFRESH_SEC, function() refresh(true) end)
 
 local pinTimer = nil
