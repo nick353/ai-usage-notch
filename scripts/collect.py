@@ -76,18 +76,34 @@ def load_config():
 def load_cache():
     try:
         with open(CACHE_PATH, encoding="utf-8") as f:
-            d = json.load(f)
-            return d if isinstance(d, dict) else {}
+            raw = f.read()
+            d = json.loads(raw)
+            if isinstance(d, dict):
+                d["_prev_raw_len"] = len(raw)
+                return d
     except Exception:
-        return {}
+        pass
+    return {}
 
 
 def save_cache(cache):
     try:
+        # 旧バージョンの巨大キャッシュを掃除
+        for old_k in ("gemini_tx_v1", "gemini_429_v1", "codex", "aos_usage_v1"):
+            cache.pop(old_k, None)
+        prev_len = cache.pop("_prev_raw_len", None)
+        body = json.dumps(cache, separators=(",", ":"))
+        if prev_len == len(body) and os.path.isfile(CACHE_PATH):
+            try:
+                with open(CACHE_PATH, encoding="utf-8") as f:
+                    if f.read() == body:
+                        return
+            except Exception:
+                pass
         os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
         tmp = CACHE_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cache, f)
+            f.write(body)
         os.replace(tmp, CACHE_PATH)
     except Exception:
         pass
@@ -127,6 +143,29 @@ def fmt_jst(ts):
         return dt.strftime("%-m/%-d %H:%M")
     except Exception:
         return ""
+
+
+STALE_SEC = 6 * 3600
+
+
+def stale_info(ts, now):
+    """記録時刻が6時間以上前なら (True, '約○時間前') を返す。"""
+    if not ts or not isinstance(ts, (int, float)):
+        return False, ""
+    age = now - float(ts)
+    if age < STALE_SEC:
+        return False, ""
+    if age >= 86400:
+        days = int(age // 86400)
+        return True, T(f"約{days}日前", f"~{days}d ago")
+    hrs = int(age // 3600)
+    return True, T(f"約{hrs}時間前", f"~{hrs}h ago")
+
+
+def with_stale_sub(sub, is_stale):
+    if not is_stale:
+        return sub
+    return T(f"{sub}・古", f"{sub}·old")
 
 
 def parse_iso(s):
@@ -353,11 +392,14 @@ def collect_aos_usage(now, cache=None):
     }
 
 
-def collect_claude_projects(now, cache):
+def collect_claude_projects(now, cache, force=False):
     """~/.claude/projects 配下で24時間以内に更新された会話ログから 5h / 24h トークンを集計する。"""
     base = os.path.join(HOME, ".claude", "projects")
     if not os.path.isdir(base):
         return 0, 0
+    snap = cache.get("claude_proj_snap")
+    if not force and isinstance(snap, dict) and snap.get("at") and (now - float(snap["at"])) < 90:
+        return int(snap.get("t5") or 0), int(snap.get("t24") or 0)
     cutoff_24h = now - 86400
     cutoff_5h = now - 5 * 3600
     proj_cache = cache.setdefault("claude_proj", {})
@@ -365,7 +407,18 @@ def collect_claude_projects(now, cache):
     tot_24h = 0
     active_keys = set()
 
-    for root, _, files in os.walk(base):
+    for root, dirs, files in os.walk(base):
+        # 24時間以上更新されていないプロジェクトフォルダの深い探索を抑える
+        if root == base:
+            kept = []
+            for d in dirs:
+                dp = os.path.join(root, d)
+                try:
+                    if os.stat(dp).st_mtime >= cutoff_24h - 3600:
+                        kept.append(d)
+                except Exception:
+                    kept.append(d)
+            dirs[:] = kept
         for fn in files:
             if not fn.endswith(".jsonl"):
                 continue
@@ -427,6 +480,7 @@ def collect_claude_projects(now, cache):
     for k in list(proj_cache.keys()):
         if k not in active_keys:
             del proj_cache[k]
+    cache["claude_proj_snap"] = {"at": now, "t5": tot_5h, "t24": tot_24h}
     return tot_5h, tot_24h
 
 
@@ -758,6 +812,7 @@ def _probe_claude_usage(now, cache, cfg, force=False):
     master = None
     proc = None
     buf = b""
+    saw_api_billing = False
     try:
         master, slave = pty.openpty()
         env = os.environ.copy()
@@ -800,6 +855,7 @@ def _probe_claude_usage(now, cache, cfg, force=False):
             if "Do you trust the files" in txt or "Do you trust the contents" in txt:
                 break
             if "API Usage Billing" in txt and (time.time() - t0) > 1.5:
+                saw_api_billing = True
                 break
             if sent == 0:
                 if "Make auto mode" in txt:
@@ -854,10 +910,15 @@ def _probe_claude_usage(now, cache, cfg, force=False):
 
     parsed = _parse_claude_usage_output(buf.decode("utf-8", errors="ignore"), now)
     if parsed:
-        cache["claude_official_usage_v1"] = {"at": now, "data": parsed}
+        cache["claude_official_usage_v1"] = {"at": now, "data": parsed, "billing_mode": "subscription"}
         return parsed
 
-    cache["claude_official_usage_v1"] = {**c, "retry_after": now + 300}
+    # API 従量課金／未ログイン状態なら 30 分バックオフして毎回の無駄な起動を避ける（強制更新時は即再試行）
+    backoff = 1800 if saw_api_billing else 300
+    next_c = {**c, "retry_after": now + backoff}
+    if saw_api_billing:
+        next_c["billing_mode"] = "api_or_signed_out"
+    cache["claude_official_usage_v1"] = next_c
     if cached_data and c.get("at") and (now - float(c["at"])) < 3600:
         return cached_data
     return None
@@ -893,6 +954,11 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
     plan_name = None
     is_cli_official = False
 
+    # 直近に判明した公式プラン名（キャッシュに残っていれば「週のみプランか」の判定に使う）
+    last_cl_ent = cache.get("claude_official_usage_v1") or {}
+    last_cl_data = last_cl_ent.get("data") if isinstance(last_cl_ent.get("data"), dict) else None
+    known_plan_name = last_cl_data.get("plan_name") if last_cl_data else None
+
     # claude-week.json が無い・5分以上古い・強制更新時は claude CLI の公式 /usage から最新実測を取る
     need_cli = force_probe or week_used is None or not updated_at or (now - updated_at) > 300
     cli_official = None if official_override is _UNSET else official_override
@@ -901,7 +967,15 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
 
     if isinstance(cli_official, dict):
         cli_at = cli_official.get("at") or now
-        if updated_at is None or cli_at >= updated_at or force_probe:
+        cli_plan = cli_official.get("plan_name")
+        if cli_plan:
+            plan_name = cli_plan
+            known_plan_name = cli_plan
+        # プランが変わった／公式の方が新しい／強制更新時は公式実測で上書きする
+        plan_changed = bool(cli_plan and cache.get("claude_last_plan") and cli_plan != cache.get("claude_last_plan"))
+        if cli_plan:
+            cache["claude_last_plan"] = cli_plan
+        if updated_at is None or cli_at >= updated_at or force_probe or plan_changed:
             if cli_official.get("week_used") is not None:
                 week_used = round(float(cli_official["week_used"]))
                 if cli_official.get("week_resets"):
@@ -913,7 +987,6 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
                 five_resets = cli_official.get("five_resets")
                 is_cli_official = True
             extra_weeks = cli_official.get("extra_weeks") or []
-            plan_name = cli_official.get("plan_name")
 
     oauth = None
     if not is_cli_official and (week_used is None or not updated_at or now - updated_at > 6 * 3600):
@@ -922,7 +995,7 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
         week_used = round(oauth["week"]["used"])
         week_resets = oauth["week"]["resets"]
         updated_at = now
-    if five_used is None:
+    if five_used is None and not is_cli_official:
         for hl in reversed(read_tail_lines(hist_path, max_bytes=32_000)):
             if "fiveLast" not in hl:
                 continue
@@ -942,6 +1015,16 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
         five_used = round(oauth["five"]["used"])
         five_resets = oauth["five"]["resets"]
 
+    # リセット時刻を既に過ぎている古い記録ならリセット済み（残り100%）として扱う
+    five_reset_passed = False
+    if five_used is not None and five_resets and now >= five_resets:
+        five_used = 0
+        five_reset_passed = True
+    week_reset_passed = False
+    if week_used is not None and week_resets and now >= week_resets:
+        week_used = 0
+        week_reset_passed = True
+
     limit_active = None
     if os.path.isfile(limit_path):
         try:
@@ -949,40 +1032,60 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
                 lim = json.load(f)
             until = parse_iso(lim.get("until"))
             at = parse_iso(lim.get("at"))
+            # プラン変更や上限後の新しい正常取得があれば上限表示を自動解除する
+            recovered = bool(updated_at and at and updated_at > at + 10 and (week_used is not None and week_used < 100))
             if lim.get("kind") == "signed_out":
-                limit_active = T("サインアウト中", "Signed out")
-            elif until and until > now:
+                if not is_cli_official and not oauth:
+                    limit_active = T("サインアウト中", "Signed out")
+            elif not recovered and until and until > now:
                 limit_active = T(f"上限中（{fmt_jst(until)} まで）", f"Limit reached (until {fmt_jst(until)})")
-            elif at and (now - at) < 6 * 3600 and not until:
+            elif not recovered and at and (now - at) < 6 * 3600 and not until:
                 limit_active = T("上限中", "Limit reached")
         except Exception:
             pass
 
-    chat_5h, chat_24h = collect_claude_projects(now, cache)
+    chat_5h, chat_24h = collect_claude_projects(now, cache, force=force_probe)
     tok_5h = max(aos["claude_5h_tok"], chat_5h)
     tok_24h = max(aos["claude_24h_tok"], chat_24h)
     rec_str = T(f"記録 {fmt_jst(updated_at)}", f"recorded {fmt_jst(updated_at)}") if updated_at else ""
-    plan_tag = f" ({plan_name}・公式)" if (plan_name and is_cli_official and LANG == "ja") else (
-        f" ({plan_name} · official)" if (plan_name and is_cli_official) else ""
-    )
+    is_stale, stale_str = stale_info(updated_at, now)
+    if week_reset_passed:
+        is_stale, stale_str = False, ""
+    disp_plan = plan_name or known_plan_name
+    short_plan = re.sub(r"^Claude\s+", "", disp_plan, flags=re.I) if disp_plan else None
+    if short_plan and is_cli_official:
+        plan_tag = T(f" ({short_plan}・公式)", f" ({short_plan} · official)")
+    elif short_plan:
+        plan_tag = f" ({short_plan})"
+    else:
+        plan_tag = ""
 
     # 全AI共通の3スロット順: 1:5時間 -> 2:週間 -> 3:その他（別枠・月間・残クレなど各AI固有）
-    # Claude には月間の縛りは無い。Ultra 等で公式5時間枠が無い場合は「週のみ（—）」とする。
+    # Claude には月間の縛りは無い。Ultra 等で公式5時間枠が無いと確認できたときだけ「週のみ」、未取得なら「未取得」とする。
     views = []
+    confirmed_weekly_only = bool(
+        (is_cli_official and five_used is None)
+        or (disp_plan and "ultra" in disp_plan.lower())
+    )
 
     # 1) 5時間スロット
     if five_used is not None:
         rem5 = max(0, 100 - five_used)
-        rst5 = T(f"（{fmt_jst(five_resets)} に戻る）", f" (resets {fmt_jst(five_resets)})") if five_resets else ""
+        rst5 = T("（リセット済み）", " (reset)") if five_reset_passed else (
+            T(f"（{fmt_jst(five_resets)} に戻る）", f" (resets {fmt_jst(five_resets)})") if five_resets else ""
+        )
+        stale5 = is_stale and not five_reset_passed
+        age5 = T(f"・{stale_str}の記録", f" · {stale_str}") if stale5 else ""
         views.append({
             "key": "5h",
             "slot": "5h",
-            "sub": T("5時間", "5h"),
+            "sub": with_stale_sub(T("5時間", "5h"), stale5),
             "mode": "percent",
             "percent": rem5,
             "center": f"{rem5}%",
             "status": rem_status(rem5),
-            "tip1": T(f"Claude{plan_tag}  5時間 残り {rem5}%{rst5}", f"Claude{plan_tag}  5h: {rem5}% left{rst5}"),
+            "stale": stale5,
+            "tip1": T(f"Claude{plan_tag}  5時間 残り {rem5}%{rst5}{age5}", f"Claude{plan_tag}  5h: {rem5}% left{rst5}{age5}"),
             "tip2": T(f"5時間消費 {fmt_tokens(tok_5h)}", f"5h used {fmt_tokens(tok_5h)} tokens") + usd_note(aos['claude_5h_usd']) + (SEP + rec_str if rec_str else "") + CLICK,
         })
     else:
@@ -992,15 +1095,21 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             parts5.append(T(f"目安 ${aos['claude_5h_usd']:.1f}", f"~${aos['claude_5h_usd']:.1f}"))
         if rem_w_note:
             parts5.append(rem_w_note)
+        if confirmed_weekly_only:
+            sub5 = T("週のみ", "Wk only")
+            tip1_5 = T(f"Claude{plan_tag}  5時間枠なし（週間枠のみのプラン）", f"Claude{plan_tag}  No 5h limit (weekly-only plan)")
+        else:
+            sub5 = T("未取得", "N/A")
+            tip1_5 = T(f"Claude{plan_tag}  5時間枠 未取得（公式 /usage を取得できず）", f"Claude{plan_tag}  5h limit unavailable")
         views.append({
             "key": "5h",
             "slot": "5h",
-            "sub": T("週のみ", "Wk only"),
+            "sub": sub5,
             "mode": "percent",
             "percent": None,
             "center": "—",
             "status": "none",
-            "tip1": T(f"Claude{plan_tag}  5時間枠なし（週間枠のみのプラン）", f"Claude{plan_tag}  No 5h limit (weekly-only plan)"),
+            "tip1": tip1_5,
             "tip2": SEP.join(parts5) + CLICK,
         })
 
@@ -1019,7 +1128,10 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
         })
     elif week_used is not None:
         rem_w = max(0, 100 - week_used)
-        rst_w = T(f"（{fmt_jst(week_resets)} に戻る）", f" (resets {fmt_jst(week_resets)})") if week_resets else ""
+        rst_w = T("（リセット済み）", " (reset)") if week_reset_passed else (
+            T(f"（{fmt_jst(week_resets)} に戻る）", f" (resets {fmt_jst(week_resets)})") if week_resets else ""
+        )
+        age_w = T(f"・{stale_str}の記録", f" · {stale_str}") if is_stale else ""
         parts = [T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens")]
         if aos["claude_24h_usd"] > 0:
             parts.append(T(f"目安 ${aos['claude_24h_usd']:.1f}", f"~${aos['claude_24h_usd']:.1f}"))
@@ -1028,19 +1140,20 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
         views.append({
             "key": "week",
             "slot": "week",
-            "sub": T("週間", "Week"),
+            "sub": with_stale_sub(T("週間", "Week"), is_stale),
             "mode": "percent",
             "percent": rem_w,
             "center": f"{rem_w}%",
             "status": rem_status(rem_w),
-            "tip1": T(f"Claude{plan_tag}  週間 残り {rem_w}%{rst_w}", f"Claude{plan_tag}  Week: {rem_w}% left{rst_w}"),
+            "stale": is_stale,
+            "tip1": T(f"Claude{plan_tag}  週間 残り {rem_w}%{rst_w}{age_w}", f"Claude{plan_tag}  Week: {rem_w}% left{rst_w}{age_w}"),
             "tip2": SEP.join(parts) + CLICK,
         })
     else:
         views.append({
             "key": "week",
             "slot": "week",
-            "sub": T("週間", "Week"),
+            "sub": T("未取得", "N/A"),
             "mode": "percent",
             "percent": None,
             "center": "--",
@@ -1080,7 +1193,10 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "tip2": T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens") + usd_note(aos['claude_24h_usd']) + CLICK,
         })
 
-    return {"id": "claude", "label": "Claude", "views": views}
+    res = {"id": "claude", "label": "Claude", "views": views}
+    if disp_plan:
+        res["plan_label"] = disp_plan
+    return res
 
 
 def parse_codex_tail(fp, tail_bytes=96_000):
@@ -1116,89 +1232,112 @@ def parse_codex_tail(fp, tail_bytes=96_000):
     return last_rl, last_ts, last_tok
 
 
-def collect_codex(now, cache):
-    dt_now = datetime.fromtimestamp(now, tz=JST)
-    files = []
-    for d_off in range(0, 31):
-        d = dt_now - timedelta(days=d_off)
-        pat = os.path.join(HOME, ".codex", "sessions", d.strftime("%Y"), d.strftime("%m"), d.strftime("%d"), "*.jsonl")
-        files.extend(glob.glob(pat))
-    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+_CODEX_PLAN_LABELS = {
+    "free": "Free",
+    "plus": "Plus",
+    "prolite": "Pro Lite",
+    "pro_lite": "Pro Lite",
+    "pro": "Pro",
+    "team": "Team",
+    "business": "Business",
+    "enterprise": "Enterprise",
+    "edu": "Edu",
+}
 
-    codex_cache = cache.setdefault("codex_v2", {})
+
+def _codex_plan_label(plan_type):
+    if not plan_type or not isinstance(plan_type, str):
+        return None
+    k = plan_type.strip().lower().replace("-", "_")
+    return _CODEX_PLAN_LABELS.get(k, plan_type.strip().title())
+
+
+def collect_codex(now, cache, force_plan=False):
+    dt_now = datetime.fromtimestamp(now, tz=JST)
+    codex_cache = cache.setdefault("codex_v3", {})
     cache.pop("codex", None)
+    cache.pop("codex_v2", None)
     latest_rl = None
     latest_ts = None
-    cutoff_30d = now - 30 * 86400
-    cutoff_7d = now - 7 * 86400
     cutoff_24h = now - 86400
     cutoff_5h = now - 5 * 3600
     tok_5h = 0
     tok_24h = 0
-    tok_7d = 0
-    tok_30d = 0
-    file_toks = []
-    peak_bal = float(cache.get("codex_credits_peak") or 0.0)
+    peak_bal = 0.0 if force_plan else float(cache.get("codex_credits_peak") or 0.0)
     active_keys = set()
 
-    for fp in files:
-        try:
-            st = os.stat(fp)
-        except Exception:
+    # 新しい日付から順に辿り、直近3日（24時間トークン用）を見終えて rate_limits も取れたら即終了する
+    for d_off in range(0, 31):
+        if d_off >= 3 and latest_rl is not None:
+            break
+        d = dt_now - timedelta(days=d_off)
+        day_dir = os.path.join(HOME, ".codex", "sessions", d.strftime("%Y"), d.strftime("%m"), d.strftime("%d"))
+        if not os.path.isdir(day_dir):
             continue
-        if st.st_mtime < cutoff_30d and latest_rl is not None:
+        day_files = glob.glob(os.path.join(day_dir, "*.jsonl"))
+        if not day_files:
             continue
-        active_keys.add(fp)
-        sig = f"{int(st.st_mtime)}:{st.st_size}"
-        ent = codex_cache.get(fp)
-        if isinstance(ent, dict) and ent.get("sig") == sig:
-            rl = ent.get("rl")
-            ts = ent.get("ts")
-            tok = int(ent.get("tok") or 0)
-            bal = ent.get("bal")
-        else:
-            rl, ts, tok = parse_codex_tail(fp, 96_000)
-            if rl is None and tok == 0 and st.st_size > 96_000 and st.st_mtime >= cutoff_24h:
-                rl, ts, tok = parse_codex_tail(fp, 512_000)
-            bal = None
-            if isinstance(rl, dict):
-                cr = rl.get("credits") or {}
-                if cr.get("balance") is not None:
-                    try:
-                        bal = float(cr["balance"])
-                    except Exception:
-                        bal = None
-            # 24時間より古いファイルは巨大な rate_limits 辞書はキャッシュせず軽量保持
-            store_rl = rl if st.st_mtime >= cutoff_24h else None
-            codex_cache[fp] = {"sig": sig, "rl": store_rl, "ts": ts, "tok": tok, "bal": bal}
+        day_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        for fp in day_files:
+            try:
+                st = os.stat(fp)
+            except Exception:
+                continue
+            if st.st_mtime < cutoff_24h and latest_rl is not None:
+                continue
+            active_keys.add(fp)
+            sig = f"{int(st.st_mtime)}:{st.st_size}"
+            ent = codex_cache.get(fp)
+            if isinstance(ent, dict) and ent.get("sig") == sig:
+                rl = ent.get("rl")
+                ts = ent.get("ts")
+                tok = int(ent.get("tok") or 0)
+                bal = ent.get("bal")
+            else:
+                rl, ts, tok = parse_codex_tail(fp, 96_000)
+                if rl is None and tok == 0 and st.st_size > 96_000 and st.st_mtime >= cutoff_24h:
+                    rl, ts, tok = parse_codex_tail(fp, 512_000)
+                bal = None
+                if isinstance(rl, dict):
+                    cr = rl.get("credits") or {}
+                    if cr.get("balance") is not None:
+                        try:
+                            bal = float(cr["balance"])
+                        except Exception:
+                            bal = None
+                codex_cache[fp] = {"sig": sig, "rl": rl, "ts": ts, "tok": tok, "bal": bal}
 
-        if latest_rl is None and rl is not None:
-            latest_rl = rl
-            latest_ts = ts
-        if isinstance(bal, (int, float)) and bal > peak_bal:
-            peak_bal = float(bal)
-        if tok > 0 and st.st_mtime >= cutoff_30d:
-            tok_30d += tok
-            file_toks.append((st.st_mtime, tok))
-            if st.st_mtime >= cutoff_7d:
-                tok_7d += tok
-            if st.st_mtime >= cutoff_24h:
+            if latest_rl is None and rl is not None:
+                latest_rl = rl
+                latest_ts = ts
+            if isinstance(bal, (int, float)) and bal > peak_bal:
+                peak_bal = float(bal)
+            if tok > 0 and st.st_mtime >= cutoff_24h:
                 tok_24h += tok
-            if st.st_mtime >= cutoff_5h:
-                tok_5h += tok
+                if st.st_mtime >= cutoff_5h:
+                    tok_5h += tok
 
     for k in list(codex_cache.keys()):
         if k not in active_keys:
             del codex_cache[k]
-    if peak_bal > 0:
-        cache["codex_credits_peak"] = peak_bal
 
+    plan_type = None
+    plan_label = None
     credits_bal = None
     has_balance = False
     win_5h = None
     win_week = None
 
     if latest_rl:
+        plan_type = latest_rl.get("plan_type")
+        plan_label = _codex_plan_label(plan_type)
+        # プランが変わった（アップグレード／ダウングレード）ときは過去のクレジット最大値を基準ごとリセット
+        prev_plan = cache.get("codex_last_plan")
+        if plan_type and prev_plan and plan_type != prev_plan:
+            peak_bal = 0.0
+        if plan_type:
+            cache["codex_last_plan"] = plan_type
+
         credits = latest_rl.get("credits") or {}
         if credits.get("has_credits") and credits.get("balance") is not None:
             try:
@@ -1206,7 +1345,6 @@ def collect_codex(now, cache):
                 has_balance = credits_bal > 0
                 if credits_bal > peak_bal:
                     peak_bal = credits_bal
-                    cache["codex_credits_peak"] = peak_bal
             except Exception:
                 pass
 
@@ -1218,8 +1356,15 @@ def collect_codex(now, cache):
                 else:
                     win_5h = (wmin, wobj)
 
+    if peak_bal > 0:
+        cache["codex_credits_peak"] = peak_bal
+    elif force_plan:
+        cache.pop("codex_credits_peak", None)
+
+    plan_tag = f" ({plan_label})" if plan_label else ""
     bal_note = T(f"残クレジット {credits_bal:,.0f}", f"credits left {credits_bal:,.0f}") if has_balance else ""
     rec_note = T(f"記録 {fmt_jst(latest_ts)}", f"recorded {fmt_jst(latest_ts)}") if latest_ts else ""
+    is_stale, stale_str = stale_info(latest_ts, now)
 
     # 全AI共通の3スロット順: 1:5時間 -> 2:週間 -> 3:その他（追加クレジット残高など）
     # Codex には月間の縛りは無い。Pro Lite 等で公式5時間枠が無い場合は「週のみ（—）」とする。
@@ -1228,30 +1373,42 @@ def collect_codex(now, cache):
     # 1) 5時間スロット
     if win_5h:
         wmin, wobj = win_5h
-        used_pct = round(max(0.0, min(100.0, float(wobj["used_percent"]))))
-        rem_pct = max(0, 100 - used_pct)
         rst = wobj.get("resets_at")
-        rst_str = T(f"（{fmt_jst(rst)} に戻る）", f" (resets {fmt_jst(rst)})") if rst else ""
+        reset_passed = bool(isinstance(rst, (int, float)) and now >= float(rst))
+        if reset_passed:
+            rem_pct = 100
+            rst_str = T("（リセット済み）", " (reset)")
+        else:
+            used_pct = round(max(0.0, min(100.0, float(wobj["used_percent"]))))
+            rem_pct = max(0, 100 - used_pct)
+            rst_str = T(f"（{fmt_jst(rst)} に戻る）", f" (resets {fmt_jst(rst)})") if rst else ""
         h = max(1, int(wmin // 60))
         st = "warn" if (rem_pct == 0 and has_balance) else rem_status(rem_pct)
+        stale5 = is_stale and not reset_passed
+        age5 = T(f"・{stale_str}の記録", f" · {stale_str}") if stale5 else ""
         parts = [T(f"5時間 {fmt_tokens(tok_5h)}", f"5h {fmt_tokens(tok_5h)} tokens")]
         if rec_note:
             parts.append(rec_note)
         views.append({
             "key": "5h",
             "slot": "5h",
-            "sub": T(f"{h}時間", f"{h}h"),
+            "sub": with_stale_sub(T(f"{h}時間", f"{h}h"), stale5),
             "mode": "percent",
             "percent": rem_pct,
             "center": f"{rem_pct}%",
             "status": st,
-            "tip1": T(f"Codex  {h}時間 残り {rem_pct}%{rst_str}", f"Codex  {h}h: {rem_pct}% left{rst_str}"),
+            "stale": stale5,
+            "tip1": T(f"Codex{plan_tag}  {h}時間 残り {rem_pct}%{rst_str}{age5}", f"Codex{plan_tag}  {h}h: {rem_pct}% left{rst_str}{age5}"),
             "tip2": SEP.join(parts) + CLICK,
         })
     else:
         w_note = ""
         if win_week:
-            rem_w_tmp = max(0, 100 - round(max(0.0, min(100.0, float(win_week[1]["used_percent"])))))
+            w_rst = win_week[1].get("resets_at")
+            if isinstance(w_rst, (int, float)) and now >= float(w_rst):
+                rem_w_tmp = 100
+            else:
+                rem_w_tmp = max(0, 100 - round(max(0.0, min(100.0, float(win_week[1]["used_percent"])))))
             w_note = T(f"週間 残り {rem_w_tmp}%", f"week {rem_w_tmp}% left")
         parts5 = [T(f"直近5時間 {fmt_tokens(tok_5h)}", f"last 5h {fmt_tokens(tok_5h)} tokens")]
         if w_note:
@@ -1259,23 +1416,30 @@ def collect_codex(now, cache):
         views.append({
             "key": "5h",
             "slot": "5h",
-            "sub": T("週のみ", "Wk only"),
+            "sub": T("週のみ", "Wk only") if win_week else T("未取得", "N/A"),
             "mode": "percent",
             "percent": None,
             "center": "—",
             "status": "none",
-            "tip1": T("Codex  5時間枠なし（週間枠のみのプラン）", "Codex  No 5h limit (weekly-only plan)"),
+            "tip1": T(f"Codex{plan_tag}  5時間枠なし（週間枠のみのプラン）", f"Codex{plan_tag}  No 5h limit (weekly-only plan)") if win_week else T("Codex  5時間枠 未取得", "Codex  5h limit unavailable"),
             "tip2": SEP.join(parts5) + CLICK,
         })
 
     # 2) 週間スロット（公式）
     if win_week:
         _, wobj = win_week
-        used_pct = round(max(0.0, min(100.0, float(wobj["used_percent"]))))
-        rem_pct = max(0, 100 - used_pct)
         rst = wobj.get("resets_at")
-        rst_str = T(f"（{fmt_jst(rst)} に戻る）", f" (resets {fmt_jst(rst)})") if rst else ""
+        reset_passed = bool(isinstance(rst, (int, float)) and now >= float(rst))
+        if reset_passed:
+            rem_pct = 100
+            rst_str = T("（リセット済み）", " (reset)")
+        else:
+            used_pct = round(max(0.0, min(100.0, float(wobj["used_percent"]))))
+            rem_pct = max(0, 100 - used_pct)
+            rst_str = T(f"（{fmt_jst(rst)} に戻る）", f" (resets {fmt_jst(rst)})") if rst else ""
         st = "warn" if (rem_pct == 0 and has_balance) else rem_status(rem_pct)
+        stale_w = is_stale and not reset_passed
+        age_w = T(f"・{stale_str}の記録", f" · {stale_str}") if stale_w else ""
         parts = []
         if bal_note:
             parts.append(bal_note)
@@ -1285,19 +1449,20 @@ def collect_codex(now, cache):
         views.append({
             "key": "week",
             "slot": "week",
-            "sub": T("週間", "Week"),
+            "sub": with_stale_sub(T("週間", "Week"), stale_w),
             "mode": "percent",
             "percent": rem_pct,
             "center": f"{rem_pct}%",
             "status": st,
-            "tip1": T(f"Codex  週間 残り {rem_pct}%{rst_str}", f"Codex  Week: {rem_pct}% left{rst_str}"),
+            "stale": stale_w,
+            "tip1": T(f"Codex{plan_tag}  週間 残り {rem_pct}%{rst_str}{age_w}", f"Codex{plan_tag}  Week: {rem_pct}% left{rst_str}{age_w}"),
             "tip2": SEP.join(parts) + CLICK,
         })
     else:
         views.append({
             "key": "week",
             "slot": "week",
-            "sub": T("週間", "Week"),
+            "sub": T("未取得", "N/A"),
             "mode": "percent",
             "percent": None,
             "center": "--",
@@ -1313,12 +1478,13 @@ def collect_codex(now, cache):
         views.append({
             "key": "extra",
             "slot": "extra",
-            "sub": T("残クレ", "Credits"),
+            "sub": with_stale_sub(T("残クレ", "Credits"), is_stale),
             "mode": "percent",
             "percent": rem_cr,
             "center": f"{rem_cr}%",
             "status": rem_status(rem_cr),
-            "tip1": T(f"Codex  追加クレジット 残り {rem_cr}%（{credits_bal:,.0f} / {base_cr:,.0f}）", f"Codex  extra credits: {rem_cr}% left ({credits_bal:,.0f} / {base_cr:,.0f})"),
+            "stale": is_stale,
+            "tip1": T(f"Codex{plan_tag}  追加クレジット 残り {rem_cr}%（{credits_bal:,.0f} / {base_cr:,.0f}）", f"Codex{plan_tag}  extra credits: {rem_cr}% left ({credits_bal:,.0f} / {base_cr:,.0f})"),
             "tip2": T("週間枠を使い切ってもこの残高から稼働（過去最大残高比）", "used after weekly limit (vs peak balance)") + CLICK,
         })
     else:
@@ -1330,11 +1496,16 @@ def collect_codex(now, cache):
             "percent": None,
             "center": "—",
             "status": "none",
-            "tip1": T("Codex  追加クレジット・月間枠なし", "Codex  No extra credits or monthly limit"),
+            "tip1": T(f"Codex{plan_tag}  追加クレジット・月間枠なし", f"Codex{plan_tag}  No extra credits or monthly limit"),
             "tip2": T(f"24時間 {fmt_tokens(tok_24h)} トークン", f"24h {fmt_tokens(tok_24h)} tokens") + CLICK,
         })
 
-    return {"id": "codex", "label": "Codex", "views": views}
+    res = {"id": "codex", "label": "Codex", "views": views}
+    if plan_type:
+        res["plan"] = plan_type
+    if plan_label:
+        res["plan_label"] = plan_label
+    return res
 
 
 def gemini_model_rates(model):
@@ -1599,6 +1770,10 @@ def _parse_agy_usage_output(raw_text, now):
     m_plan = re.search(r"[^\s@]+@[^\s@]+\s+\(([^()\r\n]{2,40})\)", clean)
     if m_plan:
         plan_name = m_plan.group(1).strip()
+    else:
+        m_plan2 = re.search(r"\(((?:Google AI|Gemini|Antigravity)[^()\r\n]{1,35})\)", clean, re.I)
+        if m_plan2:
+            plan_name = m_plan2.group(1).strip()
 
     idx_gem = clean.find("GEMINI MODELS")
     if idx_gem < 0:
@@ -1671,7 +1846,7 @@ def _probe_gemini_usage(now, cache, cfg, force=False):
 
     if not force and cached_data and c.get("at"):
         rst_passed = False
-        for rk in ("gemini_5h_resets_at", "gemini_week_resets_at"):
+        for rk in ("gemini_5h_resets_at", "gemini_week_resets_at", "cg_5h_resets_at", "cg_week_resets_at"):
             rv = cached_data.get(rk)
             if isinstance(rv, (int, float)) and rv > 0 and now >= rv:
                 rst_passed = True
@@ -1836,12 +2011,19 @@ def _resolve_gemini_plan(now, cfg, cache, u5, active_reset, force_plan=False):
     else:
         plan_key = _probe_gemini_plan(now, cache, force=force_plan)
         plan_mode = "auto"
-        # 429 枠切れしていないのに現プランの5時間目安を大きく超えて動いている場合は上位プランへ自動補正
+        # 429 枠切れしていないのに現プランの5時間目安を大きく超えて動いている場合は上位プランへ自動格上げ
         if active_reset is None and u5 > GEMINI_PLANS[plan_key]["5h"] * 1.25:
             idx = GEMINI_PLAN_ORDER.index(plan_key)
             for cand in GEMINI_PLAN_ORDER[idx + 1:]:
                 plan_key = cand
                 if u5 <= GEMINI_PLANS[cand]["5h"] * 1.25:
+                    break
+        # 逆に、現プランの半分未満の消費で 429 枠切れした場合はダウングレードを自動検知して下位プランへ引き下げ
+        elif active_reset is not None and u5 > 0.5 and u5 < GEMINI_PLANS[plan_key]["5h"] * 0.5:
+            idx = GEMINI_PLAN_ORDER.index(plan_key)
+            for cand in reversed(GEMINI_PLAN_ORDER[:idx]):
+                plan_key = cand
+                if u5 >= GEMINI_PLANS[cand]["5h"] * 0.5:
                     break
 
     spec = GEMINI_PLANS[plan_key]
@@ -1861,90 +2043,149 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
     if cache is None:
         cache = {}
 
+    official = _probe_gemini_usage(now, cache, cfg, force=force_plan) if official_override is _UNSET else official_override
+    has_official = bool(official and (official.get("gemini_5h_rem") is not None or official.get("gemini_week_rem") is not None))
+
     cutoff_7d = now - 7 * 86400
-    cutoff_30d = now - 30 * 86400
-    t7 = t30 = 0
-    u7 = u30 = 0.0
-    events = []
+    cutoff_5h_scan = now - 6 * 3600
+    if official and official.get("gemini_5h_resets_at"):
+        off_5h_start = float(official["gemini_5h_resets_at"]) - 5 * 3600
+        cutoff_5h_scan = min(cutoff_5h_scan, off_5h_start - 300)
+    else:
+        off_5h_start = None
 
-    # 1. Antigravity の会話ログ（CLI・T3 Code 経由の定額枠消費分）
-    tx_cache = cache.setdefault("gemini_tx_v1", {})
-    active_keys = set()
-    for fp in _gemini_transcript_paths():
-        try:
-            st = os.stat(fp)
-        except Exception:
-            continue
-        if st.st_mtime < cutoff_30d:
-            continue
-        active_keys.add(fp)
-        sig = f"{int(st.st_mtime)}:{st.st_size}"
-        ent = tx_cache.get(fp)
-        if isinstance(ent, dict) and ent.get("sig") == sig:
-            rows = ent.get("rows") or []
-        else:
-            rows = []
+    # 1. Antigravity の会話ログ（軽量サマリキャッシュ gemini_tx_v2：7日以内のみ保持・古いファイルは3数値に圧縮）
+    tx_cache = cache.setdefault("gemini_tx_v2", {})
+    cache.pop("gemini_tx_v1", None)
+    snap = cache.get("gemini_tx_snap")
+    use_snap = (
+        has_official
+        and not force_plan
+        and isinstance(snap, dict)
+        and snap.get("at")
+        and (now - float(snap["at"])) < 90
+        and snap.get("off_5h_start") == (int(off_5h_start) if off_5h_start else None)
+    )
+
+    t5 = t7 = 0
+    u5 = u7 = 0.0
+    events_recent = []
+    latest_ev_ts = 0.0
+
+    if use_snap:
+        t5 = int(snap.get("t5") or 0)
+        t7 = int(snap.get("t7") or 0)
+        u5 = float(snap.get("u5") or 0.0)
+        u7 = float(snap.get("u7") or 0.0)
+        latest_ev_ts = float(snap.get("latest_ev_ts") or 0.0)
+    else:
+        active_keys = set()
+        for fp in _gemini_transcript_paths():
             try:
-                with open(fp, encoding="utf-8", errors="ignore") as f:
-                    for line in f:
-                        if "_tokens" not in line:
-                            continue
-                        try:
-                            d = json.loads(line)
-                        except Exception:
-                            continue
-                        it = int(d.get("input_tokens") or 0)
-                        ct = int(d.get("cache_read_tokens") or 0)
-                        ot = int(d.get("output_tokens") or 0)
-                        tok = it + ct + ot
-                        if tok <= 0:
-                            continue
-                        ts = parse_iso(d.get("created_at"))
-                        if ts is None or ts < cutoff_30d:
-                            continue
-                        ri, rc, ro = gemini_model_rates(d.get("model"))
-                        usd = (it * ri + ct * rc + ot * ro) / 1_000_000.0
-                        rows.append([ts, usd, tok])
+                st = os.stat(fp)
             except Exception:
-                pass
-            tx_cache[fp] = {"sig": sig, "rows": rows}
-        for ts, usd, tok in rows:
-            if ts < cutoff_30d:
                 continue
-            t30 += tok
-            u30 += usd
-            if ts >= cutoff_7d:
-                t7 += tok
-                u7 += usd
-            events.append((ts, usd, tok))
+            if st.st_mtime < cutoff_7d:
+                continue
+            active_keys.add(fp)
+            is_recent_file = st.st_mtime >= cutoff_5h_scan
+            sig = f"{int(st.st_mtime)}:{st.st_size}"
+            ent = tx_cache.get(fp)
+            # 5時間より古いファイルは圧縮サマリ [tot_tok, tot_usd, max_ts] だけ保持してキャッシュを1/20以下に抑える
+            if isinstance(ent, dict) and ent.get("sig") == sig and (not is_recent_file or "rows" in ent):
+                if not is_recent_file and "rows" in ent:
+                    ent = {"sig": sig, "tok": ent.get("tok", 0), "usd": ent.get("usd", 0.0), "max_ts": ent.get("max_ts", 0.0)}
+                    tx_cache[fp] = ent
+            else:
+                f_tok = 0
+                f_usd = 0.0
+                f_max_ts = 0.0
+                rows = []
+                try:
+                    with open(fp, encoding="utf-8", errors="ignore") as f:
+                        for line in f:
+                            if "_tokens" not in line:
+                                continue
+                            try:
+                                d = json.loads(line)
+                            except Exception:
+                                continue
+                            it = int(d.get("input_tokens") or 0)
+                            ct = int(d.get("cache_read_tokens") or 0)
+                            ot = int(d.get("output_tokens") or 0)
+                            tok = it + ct + ot
+                            if tok <= 0:
+                                continue
+                            ts = parse_iso(d.get("created_at"))
+                            if ts is None or ts < cutoff_7d:
+                                continue
+                            ri, rc, ro = gemini_model_rates(d.get("model"))
+                            usd = (it * ri + ct * rc + ot * ro) / 1_000_000.0
+                            f_tok += tok
+                            f_usd += usd
+                            if ts > f_max_ts:
+                                f_max_ts = ts
+                            if is_recent_file and ts >= cutoff_5h_scan:
+                                rows.append([round(ts, 1), round(usd, 5), tok])
+                except Exception:
+                    pass
+                ent = {"sig": sig, "tok": f_tok, "usd": round(f_usd, 4), "max_ts": round(f_max_ts, 1)}
+                if is_recent_file and rows:
+                    ent["rows"] = rows
+                tx_cache[fp] = ent
 
-    for k in list(tx_cache.keys()):
-        if k not in active_keys:
-            del tx_cache[k]
+            t7 += int(ent.get("tok") or 0)
+            u7 += float(ent.get("usd") or 0.0)
+            mts = float(ent.get("max_ts") or 0.0)
+            if mts > latest_ev_ts:
+                latest_ev_ts = mts
+            if is_recent_file:
+                for ts_r, usd_r, tok_r in (ent.get("rows") or []):
+                    events_recent.append((ts_r, usd_r, tok_r))
 
-    active_reset, active_429_at, known_resets = _collect_gemini_quota_resets(now, cache)
-    latest_ev_ts = max((ts for ts, _, _ in events), default=0.0)
-    if active_reset is not None and active_429_at is not None and latest_ev_ts > active_429_at + 10:
-        # 429 枠切れのあとに正常な応答が返っている（プラン変更等で解除済み）
-        active_reset = None
-    win = _compute_gemini_5h_window(events, now, known_resets)
-    u5 = win["usd"]
-    t5 = win["tok"]
-    win_start = win["win_start"]
+        for k in list(tx_cache.keys()):
+            if k not in active_keys:
+                del tx_cache[k]
+
+        if off_5h_start is not None:
+            t5 = sum(tok for ts, _, tok in events_recent if ts >= off_5h_start)
+            u5 = sum(usd for ts, usd, _ in events_recent if ts >= off_5h_start)
+
+        if has_official:
+            cache["gemini_tx_snap"] = {
+                "at": now,
+                "off_5h_start": int(off_5h_start) if off_5h_start else None,
+                "t5": t5,
+                "t7": t7,
+                "u5": round(u5, 4),
+                "u7": round(u7, 4),
+                "latest_ev_ts": latest_ev_ts,
+            }
+
+    # 公式 /usage が取れているときは 2,000件超の 429 ログ走査をスキップして軽量化する
+    active_reset = None
+    active_429_at = None
+    known_resets = []
+    win = {"active": False, "win_start": off_5h_start, "win_end": None, "usd": u5, "tok": t5}
+    if not has_official:
+        active_reset, active_429_at, known_resets = _collect_gemini_quota_resets(now, cache)
+        if active_reset is not None and active_429_at is not None and latest_ev_ts > active_429_at + 10:
+            # 429 枠切れのあとに正常な応答が返っている（プラン変更等で解除済み）
+            active_reset = None
+        win = _compute_gemini_5h_window(events_recent, now, known_resets)
+        u5 = win["usd"]
+        t5 = win["tok"]
+    else:
+        cache.pop("gemini_429_v1", None)
+
+    win_start = off_5h_start if off_5h_start is not None else win["win_start"]
     win_end = win["win_end"]
 
-    official = _probe_gemini_usage(now, cache, cfg, force=force_plan) if official_override is _UNSET else official_override
-    if official and official.get("gemini_5h_resets_at"):
-        # 公式の5時間リセット時刻が分かっているときは、その5時間前から現在までの実トークンを集計する
-        off_5h_start = float(official["gemini_5h_resets_at"]) - 5 * 3600
-        win_start = off_5h_start
-        t5 = sum(tok for ts, _, tok in events if ts >= off_5h_start)
-        u5 = sum(usd for ts, usd, _ in events if ts >= off_5h_start)
     if official and official.get("plan_name"):
         pname = official["plan_name"]
         pl = pname.lower()
         if "ultra" in pl:
-            plan_key = "ultra_5x"
+            plan_key = "ultra_20x" if "20x" in pl else "ultra_5x"
         elif "pro" in pl:
             plan_key = "pro"
         elif "plus" in pl:
@@ -1982,7 +2223,7 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
         except Exception:
             continue
         ts = parse_iso(r.get("at"))
-        if ts is None or ts < cutoff_30d:
+        if ts is None or ts < cutoff_7d:
             continue
         t = r.get("tokens")
         if isinstance(t, dict):
@@ -1990,13 +2231,14 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             ct = int(t.get("cache_read") or 0)
             ot = int(t.get("output") or 0)
             tok = it + ct + ot
-            t30 += tok
-            if ts >= cutoff_7d:
-                t7 += tok
+            t7 += tok
             if win_start is not None and ts >= win_start:
                 t5 += tok
 
-    rec_note = T(f"記録 {fmt_jst(official['at'])}", f"recorded {fmt_jst(official['at'])}") if (official and official.get("at")) else ""
+    off_at = official.get("at") if official else None
+    rec_note = T(f"記録 {fmt_jst(off_at)}", f"recorded {fmt_jst(off_at)}") if off_at else ""
+    off_stale, off_stale_str = stale_info(off_at, now)
+    off_age_tag = T(f"・{off_stale_str}の記録", f" · {off_stale_str}") if off_stale else ""
 
     # 5時間ビュー: 公式 `/usage` が取れたら実測値を最優先、無いときだけ429ログ・固定5時間枠の推計
     if official and official.get("gemini_5h_rem") is not None:
@@ -2011,12 +2253,13 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
         view_5h = {
             "key": "5h",
             "slot": "5h",
-            "sub": T("5時間", "5h"),
+            "sub": with_stale_sub(T("5時間", "5h"), off_stale),
             "mode": "percent",
             "percent": rem_5h,
             "center": f"{rem_5h}%",
             "status": rem_status(rem_5h),
-            "tip1": T(f"Gemini{plan_tag}  5時間 残り {rem_f:.1f}%{rst_s}", f"Gemini{plan_tag}  5h: {rem_f:.1f}% left{rst_s}"),
+            "stale": off_stale,
+            "tip1": T(f"Gemini{plan_tag}  5時間 残り {rem_f:.1f}%{rst_s}{off_age_tag}", f"Gemini{plan_tag}  5h: {rem_f:.1f}% left{rst_s}{off_age_tag}"),
             "tip2": SEP.join(parts) + CLICK,
         }
     elif active_reset is not None:
@@ -2076,31 +2319,25 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
         }
 
     # 週間ビュー: 公式 `/usage` が取れたら実測値を最優先
-    eff_cap_m = cap_m
     if official and official.get("gemini_week_rem") is not None:
         rem_f = max(0.0, min(100.0, float(official["gemini_week_rem"])))
         used_f = max(0.0, 100.0 - rem_f)
         rem_w = round(rem_f)
         rst = official.get("gemini_week_resets_at")
         rst_s = T(f"（{fmt_jst(rst)} に戻る）", f" (resets {fmt_jst(rst)})") if rst else ""
-        if used_f >= 5.0 and rst:
-            w_start = float(rst) - 7 * 86400
-            u_win_w = sum(usd for ts, usd, _ in events if ts >= w_start)
-            if u_win_w > 5.0:
-                eff_cap_w = max(cap_w, u_win_w / (used_f / 100.0))
-                eff_cap_m = max(cap_m, eff_cap_w * (30.0 / 7.0))
         parts = [T(f"消費 {used_f:.1f}%", f"{used_f:.1f}% used"), T(f"7日 {fmt_tokens(t7)}", f"7d {fmt_tokens(t7)} tokens")]
         if rec_note:
             parts.append(rec_note)
         view_week = {
             "key": "week",
             "slot": "week",
-            "sub": T("週間", "Week"),
+            "sub": with_stale_sub(T("週間", "Week"), off_stale),
             "mode": "percent",
             "percent": rem_w,
             "center": f"{rem_w}%",
             "status": rem_status(rem_w),
-            "tip1": T(f"Gemini{plan_tag}  週間 残り {rem_f:.1f}%{rst_s}", f"Gemini{plan_tag}  Week: {rem_f:.1f}% left{rst_s}"),
+            "stale": off_stale,
+            "tip1": T(f"Gemini{plan_tag}  週間 残り {rem_f:.1f}%{rst_s}{off_age_tag}", f"Gemini{plan_tag}  Week: {rem_f:.1f}% left{rst_s}{off_age_tag}"),
             "tip2": SEP.join(parts) + CLICK,
         }
     else:
@@ -2225,10 +2462,21 @@ def collect_opencode_db(now, cache=None):
         return 0.0, 0.0, 0.0
 
 
+OPENCODE_PLANS = {
+    "go":    {"label": "Go",     "5h": 7.0,  "week": 17.5, "month": 35.0},
+    "go_2x": {"label": "Go 2x",  "5h": 14.0, "week": 35.0, "month": 70.0},
+    "pro":   {"label": "Pro",    "5h": 25.0, "week": 75.0, "month": 150.0},
+}
+
+
 def collect_opencode(now, aos, cfg, cache=None):
-    cap_5h = float(cfg.get("opencode_5h_usd") or 7.0)
-    cap_w = float(cfg.get("opencode_week_usd") or 17.5)
-    cap_m = float(cfg.get("opencode_month_usd") or 35.0)
+    raw_plan = str(cfg.get("opencode_plan") or "go").strip().lower().replace("-", "_").replace(" ", "_")
+    plan_key = raw_plan if raw_plan in OPENCODE_PLANS else "go"
+    spec = OPENCODE_PLANS[plan_key]
+    cap_5h = float(cfg.get("opencode_5h_usd") or spec["5h"])
+    cap_w = float(cfg.get("opencode_week_usd") or spec["week"])
+    cap_m = float(cfg.get("opencode_month_usd") or spec["month"])
+    plan_label = spec["label"]
 
     state_path = os.path.join(HOME, ".config", "aos", "council-state.json")
     down_until = None
@@ -2253,12 +2501,12 @@ def collect_opencode(now, aos, cfg, cache=None):
         if hit_down and down_until:
             rem = 0
             st = "danger"
-            tip1 = T(f"OpenCode Go  {title} 残り 0%（{fmt_jst(down_until)} まで停止）", f"OpenCode Go  {title}: 0% left (paused until {fmt_jst(down_until)})")
+            tip1 = T(f"OpenCode {plan_label}  {title} 残り 0%（{fmt_jst(down_until)} まで停止）", f"OpenCode {plan_label}  {title}: 0% left (paused until {fmt_jst(down_until)})")
         else:
             used_pct = min(100.0, (usd / cap) * 100) if cap > 0 else 0.0
             rem = max(0, round(100.0 - used_pct))
             st = rem_status(rem)
-            tip1 = T(f"OpenCode Go  {title} 残り {rem}%（消費 ${usd:.2f} / ${cap:.1f}）", f"OpenCode Go  {title}: {rem}% left (${usd:.2f} / ${cap:.1f} used)")
+            tip1 = T(f"OpenCode {plan_label}  {title} 残り {rem}%（目安 ${usd:.2f} / ${cap:.1f}）", f"OpenCode {plan_label}  {title}: {rem}% left (est. ${usd:.2f} / ${cap:.1f})")
         return {
             "key": key,
             "slot": slot,
@@ -2268,7 +2516,7 @@ def collect_opencode(now, aos, cfg, cache=None):
             "center": f"{rem}%",
             "status": st,
             "tip1": tip1,
-            "tip2": T(f"5h ${usd_5h:.2f}・週 ${usd_w:.2f}・月 ${usd_m:.2f}", f"5h ${usd_5h:.2f} · week ${usd_w:.2f} · month ${usd_m:.2f}") + CLICK,
+            "tip2": T(f"5h ${usd_5h:.2f}・週 ${usd_w:.2f}・月 ${usd_m:.2f}・••• からプラン変更可", f"5h ${usd_5h:.2f} · week ${usd_w:.2f} · month ${usd_m:.2f} · change plan in •••") + CLICK,
         }
 
     # 全AI共通の3スロット順: 1:5時間 -> 2:週間 -> 3:その他（OpenCode は月間枠）
@@ -2277,7 +2525,7 @@ def collect_opencode(now, aos, cfg, cache=None):
         make_view("week", "week", T("週間", "Week"), T("週間", "Week"), usd_w, cap_w, down_until is not None and "week" in (down_limit or "").lower()),
         make_view("month", "extra", T("月間", "Month"), T("月間", "Month"), usd_m, cap_m, down_until is not None and "month" in (down_limit or "").lower()),
     ]
-    return {"id": "opencode", "label": "OpenCode", "views": views}
+    return {"id": "opencode", "label": "OpenCode", "plan": plan_key, "plan_label": plan_label, "views": views}
 
 
 def collect_custom(cfg):
@@ -2349,6 +2597,13 @@ def main():
     cfg = load_config()
     cache = load_cache()
     force_refresh = "--refresh-plan" in sys.argv
+    if force_refresh:
+        # プラン変更直後の強制更新時は、全AIのプラン判定・再試行待ちキャッシュをクリアして取り直す
+        for k in ("claude_oauth", "gemini_plan_probe_v1", "gemini_tx_snap", "claude_proj_snap"):
+            cache.pop(k, None)
+        for k in ("claude_official_usage_v1", "gemini_official_usage_v1"):
+            if isinstance(cache.get(k), dict):
+                cache[k].pop("retry_after", None)
     aos = collect_aos_usage(now, cache)
 
     # Claude / Gemini の公式 /usage 取得はキャッシュ切れ時に数秒かかるため並列実行する
@@ -2388,7 +2643,7 @@ def main():
 
     items = [
         collect_claude(now, aos, cache, cfg, force_probe=force_refresh, official_override=claude_off),
-        collect_codex(now, cache),
+        collect_codex(now, cache, force_plan=force_refresh),
         collect_gemini(now, cfg, cache, force_plan=force_refresh, official_override=gemini_off),
         collect_opencode(now, aos, cfg, cache),
     ] + collect_custom(cfg)
@@ -2405,9 +2660,22 @@ def main():
     hide = set(cfg.get("hide") or [])
     for it in items:
         it["present"] = bool(present.get(it["id"], True)) and it["id"] not in hide and it.get("label") not in hide
+
+    # 表示中AIのうち実数値が一番多く埋まるスロットを自動推奨（同数なら week 優先、次に 5h）
+    slot_scores = {"week": 0, "5h": 0, "extra": 0}
+    for it in items:
+        if not it.get("present"):
+            continue
+        for v in it.get("views") or []:
+            sl = v.get("slot")
+            if sl in slot_scores and v.get("percent") is not None:
+                slot_scores[sl] += 1
+    recommended_slot = max(("week", "5h", "extra"), key=lambda s: slot_scores[s])
+
     out = {
         "updated_at": int(now),
         "updated_str": fmt_jst(now),
+        "recommended_slot": recommended_slot,
         "items": items,
     }
     json.dump(out, sys.stdout, ensure_ascii=False)

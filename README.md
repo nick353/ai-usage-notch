@@ -10,7 +10,8 @@
 - **Remaining %, like a battery.** Green = plenty, orange = getting low, red = almost out.
 - **Every AI you pay for, in one place.** Claude (5-hour and weekly limits), Codex (weekly limit and extra credits), Gemini/Antigravity and OpenCode Go.
 - **Only shows what you use.** AIs that are not installed on your Mac are hidden automatically.
-- **Small and readable.** About 1,800 lines of Lua + Python on top of [Hammerspoon](https://www.hammerspoon.org/). No app to trust, no account, no telemetry.
+- **Follows plan upgrades & downgrades.** Automatically detects plan changes, reset times, and 5h/weekly/extra pools for Claude, Codex, and Gemini (plus one-click plan switching for Gemini & OpenCode in the **•••** menu).
+- **Small and readable.** About 3,600 lines of Lua + Python on top of [Hammerspoon](https://www.hammerspoon.org/). No app to trust, no account, no telemetry.
 
 ## Install (1 minute)
 
@@ -31,9 +32,9 @@ The first time Claude limits are read, macOS may ask whether `security` can read
 |---|---|
 | Touch the screen edge | The notch opens |
 | Hover a ring | Details: when the limit resets, tokens used, credits left |
-| Click a ring | Switch the time window (5h → week → month, or limit → tokens) |
-| `option` + click | Refresh now |
-| Long-press or drag | Move the notch anywhere; it snaps to the nearest edge and remembers the spot |
+| Click a ring | Switch all AIs together (5h → week → extra/credits/month) and remember your choice (`shift` + click for one AI) |
+| `option` + click | Refresh now and re-check subscription plans |
+| Long-press or drag | Move the notch to any edge on any display; it snaps and remembers the screen & spot |
 | `ctrl` + `option` + `cmd` + `U` | Peek for 5 seconds |
 | Click **•••** at the bottom, or right-click | Choose what to show: turn AIs and time windows on/off, reorder, add your own items |
 
@@ -87,7 +88,8 @@ Copy `config.example.json` to `config.json` (the installer does this for you) an
 | `claude_oauth` | `true` | Set `false` to never read the Claude Code login (you will still see token counts) |
 | `claude_oauth_interval_sec` | `300` | How often to ask Anthropic for Claude limits |
 | `refresh_sec` | `120` | How often to refresh everything else |
-| `gemini_plan` | `"auto"` | Gemini plan baseline (`"auto"`, `"free"`, `"plus"`, `"pro"`, `"ultra_5x"`, `"ultra_20x"`). `auto` detects your tier from `agy models` and usage; also switchable from the **•••** menu |
+| `gemini_plan` | `"auto"` | Gemini plan baseline (`"auto"`, `"free"`, `"plus"`, `"pro"`, `"ultra_5x"`, `"ultra_20x"`). `auto` detects upgrades/downgrades automatically; also switchable from the **•••** menu |
+| `opencode_plan` | `"go"` | OpenCode plan preset (`"go"`, `"go_2x"`, `"pro"`). Also switchable from the **•••** menu |
 | `gemini_*_usd`, `opencode_*_usd` | optional | Manual overrides for the estimated % caps |
 
 Run `./doctor.sh` to check your setup.

@@ -79,9 +79,12 @@ local items = {
 }
 -- 各AIで共通の現在スロット（1:5時間 -> 2:週間 -> 3:その他［月間・別枠・残クレ］。クリックで全AI一斉切替）
 local SLOT_ORDER = { "5h", "week", "extra" }
-local globalSlot = "5h"
+local savedSlot = hs.settings.get("aiusage.slot")
+local userPinnedSlot = (savedSlot == "5h" or savedSlot == "week" or savedSlot == "extra")
+local globalSlot = userPinnedSlot and savedSlot or "week"
 local globalStep = 1
 local viewOverride = {} -- shift+クリックで個別切替したときだけ使う
+local recommendedSlot = "week"
 
 local notch = hs.canvas.new({ x = 0, y = 0, w = REST_W, h = H + 20 })
 local tip = hs.canvas.new({ x = 0, y = 0, w = 10, h = 10 })
@@ -98,8 +101,28 @@ local mode = "docked"
 local float = { x = 0, y = 0, sx = 1, sy = 1, vx = 0, vy = 0 }
 local drawnW = nil
 local activeHoverId = nil
+local savedScreenUUID = hs.settings.get("aiusage.screen")
 
-local function screenFrame() return hs.screen.primaryScreen():fullFrame() end
+local function screenByPoint(px, py)
+  for _, s in ipairs(hs.screen.allScreens()) do
+    local f = s:fullFrame()
+    if px >= f.x and px <= f.x + f.w and py >= f.y and py <= f.y + f.h then
+      return s
+    end
+  end
+  return hs.screen.primaryScreen()
+end
+
+local function targetScreen()
+  if savedScreenUUID then
+    for _, s in ipairs(hs.screen.allScreens()) do
+      if s:getUUID() == savedScreenUUID then return s end
+    end
+  end
+  return hs.screen.primaryScreen()
+end
+
+local function screenFrame() return targetScreen():fullFrame() end
 
 local function centerY(f, T)
   return clamp(f.y + f.h * yfrac, f.y + 30 + T / 2, f.y + f.h - 8 - T / 2)
@@ -236,7 +259,8 @@ local function buttons(els, cx, top)
     for _, e in ipairs(ring(it.id, cx, cy, col, frac)) do table.insert(els, e) end
     table.insert(els, centerText(v.center, cx, cy, WHITE))
     table.insert(els, nameLabel(it.label, cx, cy + 17))
-    local subCol = v.mode == "percent" and SUB_DIM or { red = 0.52, green = 0.72, blue = 0.92 }
+    local subCol = v.stale and { red = 0.88, green = 0.66, blue = 0.30 }
+      or (v.mode == "percent" and SUB_DIM or { red = 0.52, green = 0.72, blue = 0.92 })
     table.insert(els, subLabel(v.sub, cx, cy + 28, subCol))
   end
   local gy = top + H - 14
@@ -368,22 +392,31 @@ end
 
 ---------------------------------------------------------------- 非同期データ更新
 local fetchTask = nil
+local setMotionRunning
 local function refresh(force, refreshPlan)
   if fetchTask then return end
   local now = hs.timer.secondsSinceEpoch()
   if not force and (now - lastFetch) < 60 then return end
   loading = true
+  if setMotionRunning then setMotionRunning(true) end
   if mode == "docked" and width > REST_W + 1 then draw() end
   local args = { COLLECT, "--lang", LANG }
   if refreshPlan then table.insert(args, "--refresh-plan") end
   fetchTask = hs.task.new("/usr/bin/python3", function(code, out)
     fetchTask = nil
     loading = false
+    if setMotionRunning then setMotionRunning(false) end
     lastFetch = hs.timer.secondsSinceEpoch()
     if code == 0 and out and #out > 0 then
       local ok, data = pcall(hs.json.decode, out)
       if ok and type(data) == "table" and type(data.items) == "table" and #data.items > 0 then
         rawItems = data.items
+        if type(data.recommended_slot) == "string" then
+          recommendedSlot = data.recommended_slot
+          if not userPinnedSlot then
+            globalSlot = recommendedSlot
+          end
+        end
         applyPrefs()
       end
     end
@@ -395,6 +428,7 @@ local function refresh(force, refreshPlan)
   if not fetchTask:start() then
     fetchTask = nil
     loading = false
+    if setMotionRunning then setMotionRunning(false) end
   end
 end
 
@@ -410,7 +444,10 @@ local function dockedCenter(f, s)
 end
 
 local function snap()
-  local f = screenFrame()
+  local scr = screenByPoint(float.x, float.y)
+  savedScreenUUID = scr:getUUID()
+  hs.settings.set("aiusage.screen", savedScreenUUID)
+  local f = scr:fullFrame()
   side = (float.x < f.x + f.w / 2) and "left" or "right"
   yfrac = clamp((float.y - f.y) / f.h, 0.08, 0.92)
   hs.settings.set("aiusage.side", side)
@@ -607,6 +644,39 @@ local function openMenu()
         end })
       end
     end
+    if it.id == "claude" or it.id == "codex" then
+      table.insert(sub, { title = "-" })
+      local pl = tostring(it.plan_label or L("自動判定", "Auto"))
+      table.insert(sub, { title = L("プラン: " .. pl .. "（自動追従）", "Plan: " .. pl .. " (auto)"), disabled = true })
+      table.insert(sub, { title = L("プラン変更を今すぐ再確認", "Re-check plan now"), fn = function() refresh(true, true) end })
+    end
+    if it.id == "opencode" then
+      local curCfg = readConfigFile()
+      local curOc = tostring(curCfg.opencode_plan or "go"):lower()
+      local function setOcPlan(val)
+        local c = readConfigFile()
+        c.opencode_plan = val
+        c.opencode_5h_usd = nil
+        c.opencode_week_usd = nil
+        c.opencode_month_usd = nil
+        writeConfigFile(c)
+        refresh(true, true)
+      end
+      table.insert(sub, { title = "-" })
+      table.insert(sub, { title = L("プラン（上限の基準）", "Plan (cap baseline)"), disabled = true })
+      local ocOpts = {
+        { key = "go",    title = "   Go ($7 / $17.5 / $35)" },
+        { key = "go_2x", title = "   Go 2x ($14 / $35 / $70)" },
+        { key = "pro",   title = "   Pro ($25 / $75 / $150)" },
+      }
+      for _, opt in ipairs(ocOpts) do
+        table.insert(sub, {
+          title = opt.title,
+          checked = (curOc == opt.key) or (opt.key == "go" and curOc == ""),
+          fn = function() setOcPlan(opt.key) end,
+        })
+      end
+    end
     if it.id == "gemini" then
       local curCfg = readConfigFile()
       local curPlan = tostring(curCfg.gemini_plan or "auto"):lower()
@@ -656,12 +726,14 @@ local function openMenu()
   end })
   table.insert(m, { title = L("表示を最初に戻す", "Reset what is shown"), fn = function()
     prefs = blankPrefs()
-    globalSlot = "5h"
+    hs.settings.clear("aiusage.slot")
+    userPinnedSlot = false
+    globalSlot = recommendedSlot or "week"
     globalStep = 1
     viewOverride = {}
     changed()
   end })
-  table.insert(m, { title = L("今すぐ新しくする", "Refresh now"), fn = function() refresh(true, true) end })
+  table.insert(m, { title = L("今すぐ新しくする（プランも再確認）", "Refresh now (re-check plans)"), fn = function() refresh(true, true) end })
   menuBar = menuBar or hs.menubar.new(false)
   menuBar:setMenu(m)
   local nf = notch:frame()
@@ -702,6 +774,8 @@ local function click(id)
       local curPos = 1
       for i, s in ipairs(slots) do if s == globalSlot then curPos = i; break end end
       globalSlot = slots[(curPos % #slots) + 1]
+      userPinnedSlot = true
+      hs.settings.set("aiusage.slot", globalSlot)
       globalStep = globalStep + 1
     elseif it and type(it.views) == "table" and #it.views > 1 then
       globalStep = globalStep + 1
@@ -788,12 +862,24 @@ notch:mouseCallback(function(_, msg, id)
   end
 end)
 
-local motion = hs.timer.doEvery(1 / 12, function()
-  if loading then
-    pulse = pulse + 0.45
-    if mode == "docked" and width > REST_W + 1 then draw() end
+-- アニメーション用タイマーは読み込み中だけ動かし、普段は完全に止めて CPU 負荷を抑える
+local motion = nil
+setMotionRunning = function(on)
+  if on then
+    if not motion then
+      motion = hs.timer.doEvery(1 / 12, function()
+        if not loading then
+          motion:stop(); motion = nil
+          return
+        end
+        pulse = pulse + 0.45
+        if mode == "docked" and width > REST_W + 1 then draw() end
+      end)
+    end
+  elseif motion then
+    motion:stop(); motion = nil
   end
-end)
+end
 
 local edgeWatch = hs.timer.doEvery(1 / 20, function()
   if mode ~= "docked" or press then return end
@@ -872,10 +958,10 @@ M.refresh = function() refresh(true) end
 M.peek = peek
 M.cycle = click
 M.slot = function() return globalSlot end
-M.setSlot = function(s) globalSlot = s; viewOverride = {}; draw() end
+M.setSlot = function(s) globalSlot = s; userPinnedSlot = true; hs.settings.set("aiusage.slot", s); viewOverride = {}; draw() end
 M.items = function() return items end
 M.frame = function() return notch:frame() end
 M.debugShowTip = showTipForId
 M.openMenu = openMenu
-M._keep = { notch, tip, motion, edgeWatch, screenWatch, autoRefresh, rightTap }
+M._keep = { notch, tip, edgeWatch, screenWatch, autoRefresh, rightTap }
 return M
