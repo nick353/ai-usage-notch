@@ -88,7 +88,7 @@ Copy `config.example.json` to `config.json` (the installer does this for you) an
 | `claude_oauth` | `true` | Set `false` to never read the Claude Code login (you will still see token counts) |
 | `claude_oauth_interval_sec` | `300` | How often to ask Anthropic for Claude limits |
 | `refresh_sec` | `120` | How often to refresh everything else |
-| `gemini_plan` | `"auto"` | Gemini plan baseline (`"auto"`, `"free"`, `"plus"`, `"pro"`, `"ultra_5x"`, `"ultra_20x"`). `auto` detects upgrades/downgrades automatically; also switchable from the **•••** menu |
+| `gemini_plan` | `"auto"` | Gemini plan baseline (`"auto"`, `"free"`, `"plus"`, `"pro"`, `"ultra"`). `auto` detects upgrades/downgrades automatically; also switchable from the **•••** menu |
 | `opencode_plan` | `"go"` | OpenCode plan preset (`"go"`, `"go_2x"`, `"pro"`). Also switchable from the **•••** menu |
 | `gemini_*_usd`, `opencode_*_usd` | optional | Manual overrides for the estimated % caps |
 

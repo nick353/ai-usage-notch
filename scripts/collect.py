@@ -954,10 +954,15 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
     plan_name = None
     is_cli_official = False
 
-    # 直近に判明した公式プラン名（キャッシュに残っていれば「週のみプランか」の判定に使う）
+    # 直近24時間以内に判明した公式プラン名だけ「週のみプランか」の判定に使う（古いキャッシュの誤表示を防ぐ）
     last_cl_ent = cache.get("claude_official_usage_v1") or {}
     last_cl_data = last_cl_ent.get("data") if isinstance(last_cl_ent.get("data"), dict) else None
-    known_plan_name = last_cl_data.get("plan_name") if last_cl_data else None
+    last_cl_at = last_cl_ent.get("at")
+    known_plan_name = (
+        last_cl_data.get("plan_name")
+        if (last_cl_data and isinstance(last_cl_at, (int, float)) and (now - float(last_cl_at)) < 86400)
+        else None
+    )
 
     # claude-week.json が無い・5分以上古い・強制更新時は claude CLI の公式 /usage から最新実測を取る
     need_cli = force_probe or week_used is None or not updated_at or (now - updated_at) > 300
@@ -1685,31 +1690,34 @@ def _compute_gemini_5h_window(events, now, known_resets):
     return {"active": True, "win_start": win_start, "win_end": win_end, "usd": u5, "tok": t5}
 
 
-# Gemini / Google AI プラン別の目安上限（USD 換算。Pro は実測の429到達額 $24.6 基準、Ultra は公式倍率 5x / 20x）
-GEMINI_PLAN_ORDER = ("free", "plus", "pro", "ultra_5x", "ultra_20x")
+# Gemini / Google AI プラン別の目安上限（USD 換算。公式 /usage が取れないときのフォールバック用）
+GEMINI_PLAN_ORDER = ("free", "plus", "pro", "ultra")
 GEMINI_PLANS = {
-    "free":      {"label": "Free",      "5h": 6.0,   "week": 15.0,   "month": 50.0},
-    "plus":      {"label": "Plus",      "5h": 12.0,  "week": 32.0,   "month": 100.0},
-    "pro":       {"label": "Pro",       "5h": 25.0,  "week": 65.0,   "month": 200.0},
-    "ultra_5x":  {"label": "Ultra 5x",  "5h": 125.0, "week": 325.0,  "month": 1000.0},
-    "ultra_20x": {"label": "Ultra 20x", "5h": 500.0, "week": 1300.0, "month": 4000.0},
+    "free":  {"label": "Google AI Free",  "5h": 6.0,   "week": 15.0,  "month": 50.0},
+    "plus":  {"label": "Google AI Plus",  "5h": 12.0,  "week": 32.0,  "month": 100.0},
+    "pro":   {"label": "Google AI Pro",   "5h": 25.0,  "week": 65.0,  "month": 200.0},
+    "ultra": {"label": "Google AI Ultra", "5h": 125.0, "week": 325.0, "month": 1000.0},
 }
 GEMINI_PLAN_ALIASES = {
     "free": "free",
+    "google_ai_free": "free",
     "plus": "plus",
+    "google_ai_plus": "plus",
     "pro": "pro",
+    "google_ai_pro": "pro",
     "20": "pro",
-    "ultra": "ultra_5x",
-    "ultra5": "ultra_5x",
-    "ultra5x": "ultra_5x",
-    "ultra_5x": "ultra_5x",
-    "5x": "ultra_5x",
-    "100": "ultra_5x",
-    "ultra20": "ultra_20x",
-    "ultra20x": "ultra_20x",
-    "ultra_20x": "ultra_20x",
-    "20x": "ultra_20x",
-    "200": "ultra_20x",
+    "ultra": "ultra",
+    "google_ai_ultra": "ultra",
+    "ultra5": "ultra",
+    "ultra5x": "ultra",
+    "ultra_5x": "ultra",
+    "5x": "ultra",
+    "100": "ultra",
+    "ultra20": "ultra",
+    "ultra20x": "ultra",
+    "ultra_20x": "ultra",
+    "20x": "ultra",
+    "200": "ultra",
 }
 
 
@@ -1767,13 +1775,16 @@ def _parse_agy_usage_output(raw_text, now):
     clean = re.sub(r"[ \t]+", " ", clean)
 
     plan_name = None
-    m_plan = re.search(r"[^\s@]+@[^\s@]+\s+\(([^()\r\n]{2,40})\)", clean)
-    if m_plan:
-        plan_name = m_plan.group(1).strip()
-    else:
-        m_plan2 = re.search(r"\(((?:Google AI|Gemini|Antigravity)[^()\r\n]{1,35})\)", clean, re.I)
+    vt_text = "\n".join(_render_vt100(raw_text, rows=40, cols=120))
+    for src in (vt_text, clean):
+        m_plan = re.search(r"[^\s@]+@[^\s@]+\s+\(([^()\r\n]{2,40})\)", src)
+        if m_plan:
+            plan_name = m_plan.group(1).strip()
+            break
+        m_plan2 = re.search(r"\(((?:Google AI|Gemini|Antigravity)[^()\r\n]{1,35})\)", src, re.I)
         if m_plan2:
             plan_name = m_plan2.group(1).strip()
+            break
 
     idx_gem = clean.find("GEMINI MODELS")
     if idx_gem < 0:
@@ -1890,6 +1901,7 @@ def _probe_gemini_usage(now, cache, cfg, force=False):
         deadline = t0 + 12.0
         sent = 0
         t_sent = 0.0
+        t_ready = None
         while time.time() < deadline:
             r, _, _ = select.select([master], [], [], 0.1)
             if r:
@@ -1904,13 +1916,18 @@ def _probe_gemini_usage(now, cache, cfg, force=False):
             if "Do you trust the contents" in txt:
                 break
             if sent == 0:
+                has_plan_banner = bool(re.search(r"\((?:Google AI|Gemini|Antigravity)[^()\r\n]{1,35}\)", txt, re.I))
                 if "? for shortcuts" in txt or "esc to dismiss" in txt:
-                    time.sleep(0.25)
-                    os.write(master, b"/usage")
-                    time.sleep(0.2)
-                    os.write(master, b"\r")
-                    sent = 1
-                    t_sent = time.time()
+                    if t_ready is None:
+                        t_ready = time.time()
+                    # ログイン完了後に描かれる公式プラン名バナーが出るまで最大 2.2 秒待ってから /usage を送る
+                    if has_plan_banner or (time.time() - t_ready) >= 2.2:
+                        time.sleep(0.15)
+                        os.write(master, b"/usage")
+                        time.sleep(0.2)
+                        os.write(master, b"\r")
+                        sent = 1
+                        t_sent = time.time()
                 elif "not signed in" in txt.lower() and "signing in" not in txt.lower() and (time.time() - t0) > 3.5:
                     break
             else:
@@ -1984,7 +2001,7 @@ def _probe_gemini_plan(now, cache, force=False):
         detected = None
         if r.returncode == 0 and txt.strip():
             if "gemini-4-carbon" in txt or "g1-ultra" in txt or "orchestrator-ultra" in txt:
-                detected = "ultra_5x"
+                detected = "ultra"
             elif "gemini-4-neon" in txt or "g1-pro" in txt:
                 detected = "pro"
             elif "gemini-4-hydrogen" in txt:
@@ -2185,7 +2202,7 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
         pname = official["plan_name"]
         pl = pname.lower()
         if "ultra" in pl:
-            plan_key = "ultra_20x" if "20x" in pl else "ultra_5x"
+            plan_key = "ultra"
         elif "pro" in pl:
             plan_key = "pro"
         elif "plus" in pl:

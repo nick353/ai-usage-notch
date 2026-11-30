@@ -693,12 +693,11 @@ local function openMenu()
       table.insert(sub, { title = "-" })
       table.insert(sub, { title = L("プラン（目安の基準）", "Plan (cap baseline)"), disabled = true })
       local planOpts = {
-        { key = "auto",      title = L("   自動判定（いま: " .. detectedLabel .. "）", "   Auto (now: " .. detectedLabel .. ")") },
-        { key = "free",      title = "   Free" },
-        { key = "plus",      title = "   Plus ($5)" },
-        { key = "pro",       title = "   Pro ($20)" },
-        { key = "ultra_5x",  title = "   Ultra 5x ($100)" },
-        { key = "ultra_20x", title = "   Ultra 20x ($200)" },
+        { key = "auto",  title = L("   自動判定（いま: " .. detectedLabel .. "）", "   Auto (now: " .. detectedLabel .. ")") },
+        { key = "free",  title = "   Google AI Free" },
+        { key = "plus",  title = "   Google AI Plus" },
+        { key = "pro",   title = "   Google AI Pro" },
+        { key = "ultra", title = "   Google AI Ultra" },
       }
       for _, opt in ipairs(planOpts) do
         table.insert(sub, {

@@ -88,7 +88,7 @@ Gemini の5時間・週は `agy` の公式 `/usage` から実測値を読み、�
 | `claude_oauth` | `true` | `false` にすると Claude Code のログインを読まない（使った量だけ出る） |
 | `claude_oauth_interval_sec` | `300` | Claude の枠を聞く間隔（秒） |
 | `refresh_sec` | `120` | ほかの数字を新しくする間隔（秒） |
-| `gemini_plan` | `"auto"` | Gemini のプラン基準（`"auto"`・`"free"`・`"plus"`・`"pro"`・`"ultra_5x"`・`"ultra_20x"`）。`auto` はアップグレード・ダウングレードを自動判定。**•••** メニューからも切替可能 |
+| `gemini_plan` | `"auto"` | Gemini のプラン基準（`"auto"`・`"free"`・`"plus"`・`"pro"`・`"ultra"`）。`auto` はアップグレード・ダウングレードを自動判定。**•••** メニューからも切替可能 |
 | `opencode_plan` | `"go"` | OpenCode のプラン基準（`"go"`・`"go_2x"`・`"pro"`）。**•••** メニューからも切替可能 |
 | `gemini_*_usd`・`opencode_*_usd` | 任意 | 推定の残り%に使う目安を手動で上書きしたい場合のみ |
 
