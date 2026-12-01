@@ -806,7 +806,7 @@ local function openMenu()
       table.insert(sub, { title = "-" })
       table.insert(sub, { title = L("この項目を消す", "Remove this item"), fn = function() removeCustom(it) end })
     end
-    local suffix = it.sub_off and L("（停止中）", " (off)")
+    local suffix = it.sub_ended and L("（契約なし）", " (inactive)")
       or ((it.present == false) and L("（この Mac に無い）", " (not found on this Mac)") or "")
     local name = it.label .. suffix
     table.insert(m, { title = name, checked = visible, menu = sub })

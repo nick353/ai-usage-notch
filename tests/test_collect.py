@@ -337,16 +337,37 @@ class TestCollectFixes(unittest.TestCase):
             self.assertAlmostEqual(res2["go_7d"], 2.25, places=4)
             self.assertAlmostEqual(res2["go_30d"], 6.25, places=4)
 
-    def test_claude_sub_off_shows_stopped_not_100pct(self):
+    def test_claude_sub_off_still_shows_live_remaining_plan(self):
+        # 解約手続き後(sub_off=True)でも契約期間が残っていて公式 /usage が取れればそのまま表示する
         now = 1796117000.0
         aos = {"claude_5h_tok": 0, "claude_5h_usd": 0.0, "claude_24h_tok": 0, "claude_24h_usd": 0.0}
-        res = collect.collect_claude(now, aos, {}, cfg={"claude_oauth": False}, official_override=None, skip_probe=True, sub_off=True)
-        self.assertTrue(res.get("sub_off"))
+        live = {
+            "at": now,
+            "plan_name": "Claude Ultra",
+            "five_used": None,
+            "five_resets": None,
+            "week_used": 1.0,
+            "week_resets": now + 86400 * 5,
+            "extra_weeks": [],
+        }
+        res = collect.collect_claude(now, aos, {}, cfg={"claude_oauth": False}, official_override=live, skip_probe=True, sub_off=True)
+        self.assertFalse(bool(res.get("sub_ended")))
+        vw = next(v for v in res["views"] if v["key"] == "week")
+        self.assertEqual(vw["percent"], 99)
+        self.assertEqual(vw["center"], "99%")
+
+    def test_claude_expired_billing_mode_hides_stale_week_json(self):
+        # 契約期間が本当に終了して公式CLIが api_or_signed_out を返したときだけ「契約なし」にする
+        now = 1796117000.0
+        aos = {"claude_5h_tok": 0, "claude_5h_usd": 0.0, "claude_24h_tok": 0, "claude_24h_usd": 0.0}
+        cache = {"claude_official_usage_v1": {"billing_mode": "api_or_signed_out", "retry_after": now + 1800}}
+        res = collect.collect_claude(now, aos, cache, cfg={"claude_oauth": False}, official_override=None, skip_probe=True, sub_off=True)
+        self.assertTrue(res.get("sub_ended"))
         for v in res["views"]:
             self.assertIsNone(v["percent"])
             self.assertEqual(v["status"], "none")
             self.assertEqual(v["center"], "—")
-            self.assertIn(v["sub"], ("停止中", "Off"))
+            self.assertIn(v["sub"], ("契約なし", "Inactive"))
 
     def test_gemini_official_without_banner_uses_cached_plan_without_reprobe(self):
         now = 1796117000.0

@@ -1052,7 +1052,7 @@ def _probe_claude_usage(now, cache, cfg, force=False):
         os.close(slave)
 
         t0 = time.time()
-        deadline = t0 + 14.0
+        deadline = t0 + 18.0
         sent = 0
         t_sent = 0.0
         while time.time() < deadline:
@@ -1068,7 +1068,11 @@ def _probe_claude_usage(now, cache, cfg, force=False):
             txt = _ANSI_ESCAPE_RE.sub(" ", buf.decode("utf-8", errors="ignore"))
             if "Do you trust the files" in txt or "Do you trust the contents" in txt:
                 break
-            if "API Usage Billing" in txt and (time.time() - t0) > 1.5:
+            if (
+                "API Usage Billing" in txt
+                or "Select login method" in txt
+                or "Not logged in" in txt
+            ) and (time.time() - t0) > 1.5:
                 saw_api_billing = True
                 break
             if sent == 0:
@@ -1148,17 +1152,20 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
     if sub_off is None:
         sub_off = os.path.isfile(os.path.join(HOME, ".config", "aos", "claude-sub-off"))
 
-    # 単体契約を停止している（claude-sub-off があり公式CLI実測も無い）場合は、古い記録を緑100%で出さず停止中を明示する
-    if sub_off and not isinstance(official_override, dict):
+    last_cl_ent = cache.get("claude_official_usage_v1") or {}
+    # 解約手続き(claude-sub-off)後でも契約期間が残っていれば公式 /usage から残量が取れるためそのまま表示する。
+    # 公式CLIが「API従量課金／未ログイン(api_or_signed_out)」を返して本当に枠が切れたときだけ古い記録を止め「契約なし」にする。
+    billing_ended = (last_cl_ent.get("billing_mode") == "api_or_signed_out") and not isinstance(official_override, dict)
+    if billing_ended and (official_override is None or skip_probe or (last_cl_ent.get("retry_after") and now < float(last_cl_ent["retry_after"]))):
         chat_5h, chat_24h = collect_claude_projects(now, cache, force=force_probe)
         tok_5h = max(aos["claude_5h_tok"], chat_5h)
         tok_24h = max(aos["claude_24h_tok"], chat_24h)
-        off_tip1 = T("Claude 単体契約 停止中（Gemini 契約内の別枠を使用）", "Claude standalone plan off (using Gemini plan pool)")
+        off_tip1 = T("Claude 単体プラン 契約なし（期間終了・未ログイン）", "Claude standalone plan inactive")
         views = [
             {
                 "key": "5h",
                 "slot": "5h",
-                "sub": T("停止中", "Off"),
+                "sub": T("契約なし", "Inactive"),
                 "mode": "percent",
                 "percent": None,
                 "center": "—",
@@ -1169,7 +1176,7 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             {
                 "key": "week",
                 "slot": "week",
-                "sub": T("停止中", "Off"),
+                "sub": T("契約なし", "Inactive"),
                 "mode": "percent",
                 "percent": None,
                 "center": "—",
@@ -1180,16 +1187,16 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             {
                 "key": "extra",
                 "slot": "extra",
-                "sub": T("停止中", "Off"),
+                "sub": T("契約なし", "Inactive"),
                 "mode": "percent",
                 "percent": None,
                 "center": "—",
                 "status": "none",
                 "tip1": off_tip1,
-                "tip2": T("Gemini の別枠スロットで確認できます", "Check Gemini's extra pool slot") + CLICK,
+                "tip2": T("Gemini 契約内の別枠は Gemini の段で確認できます", "Check Gemini's extra pool slot") + CLICK,
             },
         ]
-        return {"id": "claude", "label": "Claude", "views": views, "plan_label": T("停止中", "Off"), "sub_off": True}
+        return {"id": "claude", "label": "Claude", "views": views, "plan_label": T("契約なし", "Inactive"), "sub_ended": True}
 
     week_used = None
     week_resets = None
@@ -3361,7 +3368,7 @@ def main():
         except Exception:
             pass
 
-    skip_claude_probe = ("claude" in skip_ids) or claude_sub_off
+    skip_claude_probe = "claude" in skip_ids
     skip_codex_probe = "codex" in skip_ids
     skip_gemini_probe = "gemini" in skip_ids
 
@@ -3373,7 +3380,7 @@ def main():
     claude_off = (
         cached_cl_ent.get("data")
         if (
-            not claude_sub_off
+            cached_cl_ent.get("billing_mode") != "api_or_signed_out"
             and isinstance(cached_cl_ent.get("data"), dict)
             and isinstance(cached_cl_ent.get("at"), (int, float))
             and (now - float(cached_cl_ent["at"])) < 3600
@@ -3428,8 +3435,9 @@ def main():
     if gemini_cache_sub.get("gemini_official_usage_v1") is not None:
         cache["gemini_official_usage_v1"] = gemini_cache_sub["gemini_official_usage_v1"]
 
+    claude_item = collect_claude(now, aos, cache, cfg, force_probe=force_refresh, official_override=claude_off, skip_probe=skip_claude_probe, sub_off=claude_sub_off)
     items = [
-        collect_claude(now, aos, cache, cfg, force_probe=force_refresh, official_override=claude_off, skip_probe=skip_claude_probe, sub_off=claude_sub_off),
+        claude_item,
         collect_codex(now, cache, cfg, force_plan=force_refresh, official_override=codex_off),
         collect_gemini(now, cfg, cache, force_plan=force_refresh, official_override=gemini_off, skip_probe=skip_gemini_probe),
         collect_opencode(now, aos, cfg, cache),
@@ -3437,7 +3445,7 @@ def main():
     save_cache_locked(cache)
 
     present = {
-        "claude": os.path.isdir(os.path.join(HOME, ".claude")) and not claude_sub_off,
+        "claude": os.path.isdir(os.path.join(HOME, ".claude")) and not bool(claude_item.get("sub_ended")),
         "codex": os.path.isdir(os.path.join(HOME, ".codex")),
         "gemini": bool(glob.glob(os.path.join(HOME, ".gemini", "antigravity*", "brain")))
         or bool(glob.glob(os.path.join(HOME, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain")))
