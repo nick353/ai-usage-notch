@@ -13,6 +13,17 @@ local HOME = os.getenv("HOME")
 local BASE = debug.getinfo(1, "S").source:sub(2):match("^(.*)/hammerspoon/[^/]+$") or (HOME .. "/Projects/ai-usage-notch")
 local COLLECT = BASE .. "/scripts/collect.py"
 
+local function findPython()
+  -- Xcode CLT 未導入環境では /usr/bin/python3 が shim のため Homebrew / local 側を優先する
+  local cands = { "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3" }
+  for _, p in ipairs(cands) do
+    local a = hs.fs.attributes(p)
+    if a and a.mode == "file" then return p end
+  end
+  return "/usr/bin/env"
+end
+local PYTHON_BIN = findPython()
+
 local function loadConfig()
   local f = io.open(BASE .. "/config.json", "r")
   if not f then return {} end
@@ -398,7 +409,26 @@ end
 
 ---------------------------------------------------------------- 非同期データ更新
 local fetchTask = nil
+local fetchWatchdog = nil
 local setMotionRunning
+local prefs -- 下で初期化（非表示AIを --skip で渡すために前方宣言）
+local function hiddenSkipArg()
+  if type(prefs) ~= "table" or type(prefs.hidden) ~= "table" then return nil end
+  local list = {}
+  for k, v in pairs(prefs.hidden) do
+    if v == true and type(k) == "string" and not k:match("^custom:") then
+      table.insert(list, k)
+    end
+  end
+  if #list == 0 then return nil end
+  table.sort(list)
+  return table.concat(list, ",")
+end
+
+local function clearFetchWatchdog()
+  if fetchWatchdog then fetchWatchdog:stop(); fetchWatchdog = nil end
+end
+
 local function refresh(force, refreshPlan)
   if fetchTask then return end
   local now = hs.timer.secondsSinceEpoch()
@@ -406,9 +436,20 @@ local function refresh(force, refreshPlan)
   loading = true
   if setMotionRunning then setMotionRunning(true) end
   if mode == "docked" and width > REST_W + 1 then draw() end
-  local args = { COLLECT, "--lang", LANG }
-  if refreshPlan then table.insert(args, "--refresh-plan") end
-  fetchTask = hs.task.new("/usr/bin/python3", function(code, out)
+  local args = PYTHON_BIN == "/usr/bin/env" and { "python3", COLLECT, "--lang", LANG } or { COLLECT, "--lang", LANG }
+  if refreshPlan then
+    table.insert(args, "--refresh-plan")
+  else
+    local sk = hiddenSkipArg()
+    if sk then
+      table.insert(args, "--skip")
+      table.insert(args, sk)
+    end
+  end
+  local thisTask = nil
+  thisTask = hs.task.new(PYTHON_BIN, function(code, out)
+    if fetchTask ~= thisTask then return end
+    clearFetchWatchdog()
     fetchTask = nil
     loading = false
     if setMotionRunning then setMotionRunning(false) end
@@ -431,16 +472,32 @@ local function refresh(force, refreshPlan)
       showTipForId(activeHoverId)
     end
   end, args)
+  fetchTask = thisTask
   if not fetchTask:start() then
     fetchTask = nil
     loading = false
     if setMotionRunning then setMotionRunning(false) end
+    return
   end
+  -- 集計がハングして二度と更新されなくなる事故を防ぐため 25 秒で打ち切る
+  clearFetchWatchdog()
+  fetchWatchdog = hs.timer.doAfter(25, function()
+    fetchWatchdog = nil
+    if fetchTask == thisTask then
+      pcall(function() thisTask:terminate() end)
+      fetchTask = nil
+      loading = false
+      if setMotionRunning then setMotionRunning(false) end
+      lastFetch = hs.timer.secondsSinceEpoch()
+      draw()
+    end
+  end)
 end
 
 ---------------------------------------------------------------- つまむ・運ぶ・吸い寄せる
 local press = nil
 local spring = nil
+local growTimer = nil
 local moveFloat
 
 local function dockedCenter(f, s)
@@ -474,11 +531,15 @@ local function snap()
     if math.abs(tx - float.x) < 0.8 and math.abs(ty - float.y) < 0.8 and sp < 0.8 then
       spring:stop(); spring = nil
       mode = "docked"; width = OPEN_W; drawnW = nil; fillet = 0
-      local grow
-      grow = hs.timer.doEvery(1 / 60, function()
+      if growTimer then growTimer:stop(); growTimer = nil end
+      growTimer = hs.timer.doEvery(1 / 60, function()
+        if mode ~= "docked" then
+          if growTimer then growTimer:stop(); growTimer = nil end
+          return
+        end
         fillet = math.min(FILLET, fillet + 1.2)
         draw()
-        if fillet >= FILLET then grow:stop() end
+        if fillet >= FILLET then growTimer:stop(); growTimer = nil end
       end)
       draw()
       hovering = false
@@ -493,6 +554,8 @@ local function beginDrag()
   press.dragging = true
   if closeTimer then closeTimer:stop(); closeTimer = nil end
   if anim then anim:stop(); anim = nil end
+  if spring then spring:stop(); spring = nil end
+  if growTimer then growTimer:stop(); growTimer = nil end
   tip:hide(); activeHoverId = nil
   mode = "floating"
   float.x, float.y = press.cx, press.cy
@@ -515,7 +578,7 @@ end
 local PREF_KEY = "aiusage.prefs"
 local CONFIG_PATH = BASE .. "/config.json"
 local function blankPrefs() return { hidden = {}, shown = {}, hiddenViews = {}, order = {} } end
-local prefs = hs.settings.get(PREF_KEY)
+prefs = hs.settings.get(PREF_KEY)
 if type(prefs) ~= "table" then prefs = blankPrefs() end
 for k, v in pairs(blankPrefs()) do if type(prefs[k]) ~= "table" then prefs[k] = v end end
 local function savePrefs() hs.settings.set(PREF_KEY, prefs) end
@@ -630,11 +693,14 @@ local function openMenu()
       { title = L("表示する", "Show"), checked = visible, fn = function()
         if visible then
           prefs.hidden[it.id] = true; prefs.shown[it.id] = nil
+          changed()
         else
           prefs.hidden[it.id] = nil
           if it.present == false then prefs.shown[it.id] = true end
+          changed()
+          -- 非表示中にスキップしていた公式残量をすぐ取り直す
+          refresh(true)
         end
-        changed()
       end },
     }
     if type(it.views) == "table" and #it.views > 1 then
@@ -738,6 +804,7 @@ local function openMenu()
     globalStep = 1
     viewOverride = {}
     changed()
+    refresh(true)
   end })
   table.insert(m, { title = L("今すぐ新しくする（プランも再確認）", "Refresh now (re-check plans)"), fn = function() refresh(true, true) end })
   menuBar = menuBar or hs.menubar.new(false)
@@ -928,6 +995,17 @@ local screenWatch = hs.screen.watcher.new(function()
   cachedScreenFrame = nil
   if mode == "docked" then draw() end
 end):start()
+local wakeTimer = nil
+local wakeWatch = hs.caffeinate.watcher.new(function(ev)
+  if ev == hs.caffeinate.watcher.systemDidWake then
+    -- スリープ復帰直後のネット復帰を少し待ってから再取得する
+    if wakeTimer then wakeTimer:stop(); wakeTimer = nil end
+    wakeTimer = hs.timer.doAfter(5, function()
+      wakeTimer = nil
+      refresh(true)
+    end)
+  end
+end):start()
 local autoRefresh = hs.timer.doEvery(REFRESH_SEC, function() refresh(true) end)
 
 local pinTimer = nil
@@ -976,5 +1054,5 @@ M.items = function() return items end
 M.frame = function() return notch:frame() end
 M.debugShowTip = showTipForId
 M.openMenu = openMenu
-M._keep = { notch, tip, edgeWatch, screenWatch, autoRefresh, rightTap }
+M._keep = { notch, tip, edgeWatch, screenWatch, wakeWatch, autoRefresh, rightTap }
 return M

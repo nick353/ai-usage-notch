@@ -71,7 +71,7 @@ Claude の枠を初めて読むとき、macOS が「security がキーチェー�
 | AI | 出どころ | 見えるもの |
 |---|---|---|
 | Claude | Claude Code のログインを使って Anthropic の使用量の窓口に聞く（5分に1回まで）。使った量は `~/.claude/projects/` | 5時間・週の枠の残り、5時間・24時間の使用量 |
-| Codex | `~/.codex/sessions/` の最新の `rate_limits` | 週の枠の残り、追加クレジット、使用量 |
+| Codex | Codex CLI（`codex app-server`）の公式残量（5分キャッシュ）＋`~/.codex/sessions/` へフォールバック | 週の枠の残り、追加クレジット、使用量 |
 | Gemini | Antigravity CLI（`agy`）の公式 `/usage`（5分に1回キャッシュ）＋ログ | 5時間・週の公式残り%、契約内の Claude/GPT 別枠、使用量 |
 | OpenCode Go | `~/.local/share/opencode/opencode.db` | `config.json` の目安に対する使った額 |
 

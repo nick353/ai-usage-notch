@@ -71,7 +71,7 @@ Commands run with your login shell (`bash -l`), so your `PATH` and environment v
 | AI | Source | What you see |
 |---|---|---|
 | Claude | Anthropic's usage endpoint, using your existing Claude Code login (every 5 min at most). Token counts from `~/.claude/projects/` | 5-hour and weekly limit left, tokens in the last 5h / 24h |
-| Codex | The latest `rate_limits` in `~/.codex/sessions/` | Weekly limit left, extra credits, tokens |
+| Codex | Codex CLI (`codex app-server`) official rate limits (cached every 5 min) + fallback to `~/.codex/sessions/` | Weekly limit left, extra credits, tokens |
 | Gemini | Antigravity CLI (`agy`) official `/usage` (cached every 5 min) + local transcripts | Official 5h & weekly % left, bundled Claude/GPT pool, tokens |
 | OpenCode Go | `~/.local/share/opencode/opencode.db` | Spend vs. the caps in `config.json` |
 
