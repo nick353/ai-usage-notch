@@ -77,6 +77,8 @@ class TestCollectFixes(unittest.TestCase):
         self.assertAlmostEqual(parsed["gemini_5h_rem"], 81.2)
         self.assertAlmostEqual(parsed["cg_week_rem"], 42.5)
         self.assertAlmostEqual(parsed["cg_5h_rem"], 60.0)
+        # "Refreshes in 1d 15h 49m" の "15h" を "5h" 見出しに誤爆せず正確に 1d15h49m を読めること
+        self.assertEqual(parsed["cg_week_resets_at"], now + 86400 + 15 * 3600 + 49 * 60)
         self.assertIsNotNone(parsed["cg_5h_resets_at"])
 
     def test_gemini_reset_passed_correction(self):
@@ -153,6 +155,105 @@ class TestCollectFixes(unittest.TestCase):
             finally:
                 collect.CACHE_PATH = orig_cache
                 collect.CACHE_LOCK_PATH = orig_lock
+
+
+    def test_future_gemini_models_and_third_group(self):
+        # 将来 Gemini 5 や第3のモデルグループ（VIDEO MODELS）が追加されたケース
+        self.assertEqual(collect.gemini_model_rates("gemini-5-carbon-preview"), (4.0, 0.20, 20.0))
+        self.assertEqual(collect.gemini_model_rates("gemini-5-flash-lite"), (0.15, 0.015, 0.60))
+
+        raw = "\r\n".join([
+            "  Account: user@example.com (Google AI Ultra)",
+            "GEMINI MODELS",
+            "  7-Day Quota Remaining",
+            "    [██████████] 90.0%",
+            "    Resets in 5d 10h",
+            "  5-Hour Limit Remaining",
+            "    [████████░░] 80.0%",
+            "    Resets in 2h 0m",
+            "CLAUDE AND GPT MODELS",
+            "  Weekly Limit Remaining",
+            "    [██████░░░░] 60.0%",
+            "    Refreshes in 2d 5h",
+            "VIDEO MODELS",
+            "  Weekly Limit Remaining",
+            "    [█░░░░░░░░░] 10.0%",
+            "    Refreshes in 1d 2h",
+            "Within each group, models share limits.",
+        ])
+        now = 1796111600.0
+        parsed = collect._parse_agy_usage_output(raw, now)
+        self.assertIsNotNone(parsed)
+        self.assertAlmostEqual(parsed["gemini_week_rem"], 90.0)
+        self.assertAlmostEqual(parsed["gemini_5h_rem"], 80.0)
+        # 最も残りが少ない VIDEO MODELS (10%) が最優先で代表枠になる
+        self.assertAlmostEqual(parsed["cg_week_rem"], 10.0)
+        self.assertEqual(len(parsed["extra_groups"]), 2)
+        self.assertEqual(parsed["extra_groups"][0]["name"], "Video")
+
+        cache = {"gemini_tx_snap": {"at": now, "off_5h_start": int(parsed["gemini_5h_resets_at"] - 5 * 3600), "t5": 0, "t7": 0, "u5": 0.0, "u7": 0.0, "latest_ev_ts": 0.0}}
+        res = collect.collect_gemini(now, {}, cache=cache, official_override=parsed)
+        ex = next(v for v in res["views"] if v["key"] == "extra")
+        self.assertEqual(ex["percent"], 10)
+        self.assertIn("Video", ex["tip1"])
+        self.assertIn("Claude・GPT", ex["tip2"])
+
+    def test_future_claude_multiple_extra_pools_and_loose_headers(self):
+        # 枠線つき・英語表記ゆれ・複数モデル別枠（残りが少ない方を優先表示）
+        raw = "\r\n".join([
+            "│ 5-hour limit",
+            "│   25% used · Resets in 2h 30m",
+            "│ Weekly limit (all models)",
+            "│   40% used · Resets Dec 6 at 11:00pm (Asia/Tokyo)",
+            "│ Weekly (Sonnet)",
+            "│   15% used · Resets Dec 6 at 11:00pm (Asia/Tokyo)",
+            "│ Weekly (Opus)",
+            "│   92% used · Resets Dec 6 at 11:00pm (Asia/Tokyo)",
+        ])
+        now = datetime(2026, 12, 1, 7, 0, tzinfo=timezone.utc).timestamp()
+        parsed = collect._parse_claude_usage_output(raw, now)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["five_used"], 25.0)
+        self.assertEqual(parsed["week_used"], 40.0)
+        self.assertEqual(len(parsed["extra_weeks"]), 2)
+
+        aos = {"claude_5h_tok": 0, "claude_5h_usd": 0.0, "claude_24h_tok": 0, "claude_24h_usd": 0.0}
+        res = collect.collect_claude(now, aos, {}, cfg={"claude_oauth": False}, official_override=parsed, skip_probe=True)
+        ex = next(v for v in res["views"] if v["key"] == "extra")
+        # Opus (残8%) が Sonnet (残85%) より危険なため前面に出る
+        self.assertEqual(ex["percent"], 8)
+        self.assertIn("Opus", ex["tip1"])
+        self.assertIn("Sonnet", ex["tip2"])
+
+    def test_future_codex_daily_window_and_extra_pool(self):
+        # 1日枠(1440分)とモデル別追加枠(extra_pools)の動作を検証
+        now = 1796111800.0
+        rl = {
+            "primary": {"used_percent": 30.0, "window_minutes": 1440, "resets_at": now + 3600},
+            "secondary": {"used_percent": 50.0, "window_minutes": 10080, "resets_at": now + 86400},
+            "credits": {"has_credits": False, "unlimited": False, "balance": None},
+            "plan_type": "pro",
+            "extra_pools": [
+                {"name": "o4-pro", "primary": {"used_percent": 85.0, "window_minutes": 10080, "resets_at": now + 86400}, "secondary": None}
+            ],
+        }
+        res = collect.collect_codex(now, {}, cfg={}, official_override={"at": now, "rl": rl})
+        v5 = next(v for v in res["views"] if v["key"] == "5h")
+        vex = next(v for v in res["views"] if v["key"] == "extra")
+        self.assertEqual(v5["percent"], 70)
+        self.assertIn(v5["sub"], ("1日", "24h"))
+        self.assertEqual(vex["percent"], 15)
+        self.assertIn("o4-pro", vex["tip1"])
+
+    def test_gemini_format_change_warning(self):
+        now = 1796111800.0
+        cache = {
+            "gemini_official_usage_v1": {"at": now - 10, "parse_error": True},
+            "gemini_plan_probe_v1": {"at": now, "plan": "ultra", "fallback": False},
+        }
+        res = collect.collect_gemini(now, {}, cache=cache, official_override=None, skip_probe=True)
+        vw = next(v for v in res["views"] if v["key"] == "week")
+        self.assertTrue("形式変更" in vw["tip2"] or "format may have changed" in vw["tip2"])
 
 
 if __name__ == "__main__":

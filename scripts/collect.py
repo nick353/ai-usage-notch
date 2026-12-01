@@ -852,9 +852,11 @@ def _parse_claude_usage_output(raw_text, now):
     """Claude Code CLI (`claude`) の `/usage` 画面から公式の使用率とリセット時刻を抜く。"""
     if not raw_text:
         return None
-    lines = [l.strip() for l in _render_vt100(raw_text, rows=45, cols=120) if l.strip()]
+    raw_lines = _render_vt100(raw_text, rows=45, cols=120)
+    lines = [re.sub(r"^[\s│┃┆┇┊┋|•·▸▹>\-\*]+", "", l).strip() for l in raw_lines]
+    lines = [l for l in lines if l]
     plan_name = None
-    for l in lines[:8]:
+    for l in lines[:10]:
         m_pl = re.search(r"·\s*(Claude\s+[A-Za-z0-9 +_-]+)", l)
         if m_pl:
             plan_name = m_pl.group(1).strip()
@@ -870,8 +872,10 @@ def _parse_claude_usage_output(raw_text, now):
     while i < len(lines):
         l = lines[i]
         ll = l.lower()
-        if ll.startswith("current session") or ll.startswith("current week"):
-            # 直後数行から % used と Resets を拾う
+        is_five_hdr = bool(re.match(r"^(?:current\s+session|5[- ]?hour(?:\s+limit)?|session\s+limit)\b", ll))
+        is_week_hdr = bool(re.match(r"^(?:current\s+week|weekly(?:\s+limit)?|7[- ]?day(?:\s+limit)?)\b", ll))
+        if is_five_hdr or is_week_hdr:
+            # 直後数行から % used / % left と Resets を拾う
             pct = None
             rst = None
             for j in range(i, min(len(lines), i + 4)):
@@ -879,20 +883,27 @@ def _parse_claude_usage_output(raw_text, now):
                     mp = re.search(r"(\d+(?:\.\d+)?)\s*%\s*used", lines[j], re.I)
                     if mp:
                         pct = max(0.0, min(100.0, float(mp.group(1))))
-                if rst is None and "resets" in lines[j].lower():
+                    else:
+                        ml = re.search(r"(\d+(?:\.\d+)?)\s*%\s*(?:left|remaining)", lines[j], re.I)
+                        if ml:
+                            pct = max(0.0, min(100.0, 100.0 - float(ml.group(1))))
+                if rst is None and ("reset" in lines[j].lower() or "refresh" in lines[j].lower()):
                     rst = _parse_claude_reset_str(lines[j], now)
             if pct is not None:
-                if ll.startswith("current session"):
-                    five_used = pct
-                    five_resets = rst
-                elif "all models" in ll or l.strip().lower() == "current week":
-                    week_used = pct
-                    week_resets = rst
+                if is_five_hdr:
+                    if five_used is None or pct > five_used:
+                        five_used = pct
+                        five_resets = rst
+                elif "all models" in ll or re.match(r"^(?:current\s+week|weekly(?:\s+limit)?|7[- ]?day(?:\s+limit)?)\s*$", ll):
+                    if week_used is None or pct > week_used:
+                        week_used = pct
+                        week_resets = rst
                 else:
                     m_lbl = re.search(r"\(([^()]+)\)", l)
-                    if m_lbl:
+                    ename = m_lbl.group(1).strip() if m_lbl else re.sub(r"^(?:current\s+week|weekly|7[- ]?day)\s*[-:]?\s*", "", l, flags=re.I).strip()
+                    if ename:
                         extra_weeks.append({
-                            "name": m_lbl.group(1).strip(),
+                            "name": ename,
                             "used": pct,
                             "resets": rst,
                         })
@@ -1038,14 +1049,16 @@ def _probe_claude_usage(now, cache, cfg, force=False):
             except Exception:
                 pass
 
-    parsed = _parse_claude_usage_output(buf.decode("utf-8", errors="ignore"), now)
+    raw_out = buf.decode("utf-8", errors="ignore")
+    parsed = _parse_claude_usage_output(raw_out, now)
     if parsed:
-        cache["claude_official_usage_v1"] = {"at": now, "data": parsed, "billing_mode": "subscription"}
+        cache["claude_official_usage_v1"] = {"at": now, "data": parsed, "billing_mode": "subscription", "parse_error": False}
         return parsed
 
     # API 従量課金／未ログイン状態なら 30 分バックオフして毎回の無駄な起動を避ける（強制更新時は即再試行）
     backoff = 1800 if saw_api_billing else 300
-    next_c = {**c, "retry_after": now + backoff}
+    saw_usage_screen = ("usage" in raw_out.lower() or "%" in raw_out) and not saw_api_billing and len(raw_out) > 200
+    next_c = {**c, "retry_after": now + backoff, "parse_error": bool(saw_usage_screen)}
     if saw_api_billing:
         next_c["billing_mode"] = "api_or_signed_out"
     cache["claude_official_usage_v1"] = next_c
@@ -1232,6 +1245,9 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             parts5.append(T(f"目安 ${aos['claude_5h_usd']:.1f}", f"~${aos['claude_5h_usd']:.1f}"))
         if rem_w_note:
             parts5.append(rem_w_note)
+        cl_parse_err = bool(last_cl_ent.get("parse_error")) and not is_cli_official
+        if cl_parse_err:
+            parts5.append(T("公式画面の形式変更の可能性", "official UI format may have changed"))
         if confirmed_weekly_only:
             sub5 = T("週のみ", "Wk only")
             tip1_5 = T(f"Claude{plan_tag}  5時間枠なし（週間枠のみのプラン）", f"Claude{plan_tag}  No 5h limit (weekly-only plan)")
@@ -1299,13 +1315,30 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "tip2": T(f"24時間 {fmt_tokens(tok_24h)} トークン", f"24h {fmt_tokens(tok_24h)} tokens") + CLICK,
         })
 
-    # 3) その他スロット（モデル別週間枠があれば優先、無ければ別枠なし）
+    # 3) その他スロット（モデル別週間枠が複数あれば最も残りが少ない危険な枠を優先表示）
     if extra_weeks:
-        ew = extra_weeks[0]
+        def _ew_rem(e):
+            rst = e.get("resets")
+            if isinstance(rst, (int, float)) and rst > 0 and now >= float(rst):
+                return 100
+            return max(0, 100 - round(float(e.get("used") or 0)))
+
+        ranked = sorted(extra_weeks, key=_ew_rem)
+        ew = ranked[0]
         ename = str(ew.get("name") or "Extra").strip()
-        ew_rem = max(0, 100 - round(float(ew.get("used") or 0)))
         ew_rst = ew.get("resets")
-        ew_rst_s = T(f"（{fmt_jst(ew_rst)} に戻る）", f" (resets {fmt_jst(ew_rst)})") if ew_rst else ""
+        ew_passed = bool(isinstance(ew_rst, (int, float)) and ew_rst > 0 and now >= float(ew_rst))
+        ew_rem = 100 if ew_passed else max(0, 100 - round(float(ew.get("used") or 0)))
+        ew_rst_s = T("（リセット済み）", " (reset)") if ew_passed else (
+            T(f"（{fmt_jst(ew_rst)} に戻る）", f" (resets {fmt_jst(ew_rst)})") if ew_rst else ""
+        )
+        other_notes = [f"{str(o.get('name') or 'Other').strip()} {_ew_rem(o)}%" for o in ranked[1:3]]
+        parts_ew = []
+        if other_notes:
+            parts_ew.append(T("ほか " + "・".join(other_notes), "also " + ", ".join(other_notes)))
+        parts_ew.append(T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens"))
+        if rec_str:
+            parts_ew.append(rec_str)
         views.append({
             "key": "extra",
             "slot": "extra",
@@ -1315,7 +1348,7 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "center": f"{ew_rem}%",
             "status": rem_status(ew_rem),
             "tip1": T(f"Claude ({ename})  別枠 残り {ew_rem}%{ew_rst_s}", f"Claude ({ename})  Pool: {ew_rem}% left{ew_rst_s}"),
-            "tip2": T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens") + (SEP + rec_str if rec_str else "") + CLICK,
+            "tip2": SEP.join(parts_ew) + CLICK,
         })
     else:
         views.append({
@@ -1526,11 +1559,24 @@ def _probe_codex_usage(now, cache, cfg, force=False):
                     res = msg.get("result")
                     if isinstance(res, dict):
                         rl_raw = res.get("rateLimits")
-                        if not isinstance(rl_raw, dict):
-                            by_id = res.get("rateLimitsByLimitId")
-                            if isinstance(by_id, dict):
-                                rl_raw = by_id.get("codex") or next(iter(by_id.values()), None)
+                        by_id = res.get("rateLimitsByLimitId") if isinstance(res.get("rateLimitsByLimitId"), dict) else {}
+                        if not isinstance(rl_raw, dict) and by_id:
+                            rl_raw = by_id.get("codex") or next(iter(by_id.values()), None)
                         parsed_rl = _normalize_codex_rpc_rate_limits(rl_raw)
+                        # 将来モデル別の複数枠（rateLimitsByLimitId の2個目以降）が増えた場合も取りこぼさない
+                        if parsed_rl and len(by_id) > 1:
+                            main_lid = (rl_raw.get("limitId") or "codex") if isinstance(rl_raw, dict) else "codex"
+                            extra_pools = []
+                            for lid, obj in by_id.items():
+                                if lid == main_lid:
+                                    continue
+                                n_ep = _normalize_codex_rpc_rate_limits(obj)
+                                if n_ep:
+                                    name = (obj.get("limitName") or lid) if isinstance(obj, dict) else str(lid)
+                                    n_ep["name"] = str(name)
+                                    extra_pools.append(n_ep)
+                            if extra_pools:
+                                parsed_rl["extra_pools"] = extra_pools
                     found = True
                     break
     except Exception:
@@ -1664,13 +1710,41 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
             except Exception:
                 pass
 
+        def _win_rem(wobj):
+            rst = wobj.get("resets_at")
+            if isinstance(rst, (int, float)) and rst > 0 and now >= float(rst):
+                return 100.0
+            return max(0.0, 100.0 - float(wobj.get("used_percent") or 0.0))
+
         for wobj in (latest_rl.get("primary"), latest_rl.get("secondary")):
             if isinstance(wobj, dict) and isinstance(wobj.get("used_percent"), (int, float)):
                 wmin = int(wobj.get("window_minutes") or 10080)
-                if wmin >= 1440:
-                    win_week = (wmin, wobj)
+                if wmin >= 2880:
+                    # 2日以上（週間など）。複数ある場合は残りが少ない危険な枠を優先
+                    if win_week is None or _win_rem(wobj) < _win_rem(win_week[1]):
+                        win_week = (wmin, wobj)
                 else:
-                    win_5h = (wmin, wobj)
+                    # 1時間・5時間・日次（24h）など短期枠。複数ある場合は残りが少ない枠を優先
+                    if win_5h is None or _win_rem(wobj) < _win_rem(win_5h[1]):
+                        win_5h = (wmin, wobj)
+
+    # モデル別の追加枠プール（rateLimitsByLimitId の2個目以降）があれば、最も残りが少ない枠を拾う
+    codex_extra_pool = None
+    if isinstance(latest_rl, dict) and isinstance(latest_rl.get("extra_pools"), list):
+        best_ep = None
+        best_ep_rem = 101.0
+        for ep in latest_rl["extra_pools"]:
+            if not isinstance(ep, dict):
+                continue
+            for wk in ("primary", "secondary"):
+                w = ep.get(wk)
+                if isinstance(w, dict) and isinstance(w.get("used_percent"), (int, float)):
+                    rst = w.get("resets_at")
+                    rem = 100.0 if (isinstance(rst, (int, float)) and rst > 0 and now >= float(rst)) else max(0.0, 100.0 - float(w["used_percent"]))
+                    if rem < best_ep_rem:
+                        best_ep_rem = rem
+                        best_ep = {"name": str(ep.get("name") or "Extra"), "rem": round(rem), "resets_at": rst, "window_minutes": int(w.get("window_minutes") or 10080)}
+        codex_extra_pool = best_ep
 
     if peak_bal > 0:
         cache["codex_credits_peak"] = peak_bal
@@ -1699,6 +1773,8 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
             rem_pct = max(0, 100 - used_pct)
             rst_str = T(f"（{fmt_jst(rst)} に戻る）", f" (resets {fmt_jst(rst)})") if rst else ""
         h = max(1, int(wmin // 60))
+        short_lbl_ja = "1日" if h == 24 else f"{h}時間"
+        short_lbl_en = "24h" if h == 24 else f"{h}h"
         st = "warn" if (rem_pct == 0 and has_balance) else rem_status(rem_pct)
         stale5 = is_stale and not reset_passed
         age5 = T(f"・{stale_str}の記録", f" · {stale_str}") if stale5 else ""
@@ -1708,13 +1784,13 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
         views.append({
             "key": "5h",
             "slot": "5h",
-            "sub": with_stale_sub(T(f"{h}時間", f"{h}h"), stale5),
+            "sub": with_stale_sub(T(short_lbl_ja, short_lbl_en), stale5),
             "mode": "percent",
             "percent": rem_pct,
             "center": f"{rem_pct}%",
             "status": st,
             "stale": stale5,
-            "tip1": T(f"Codex{plan_tag}  {h}時間 残り {rem_pct}%{rst_str}{age5}", f"Codex{plan_tag}  {h}h: {rem_pct}% left{rst_str}{age5}"),
+            "tip1": T(f"Codex{plan_tag}  {short_lbl_ja} 残り {rem_pct}%{rst_str}{age5}", f"Codex{plan_tag}  {short_lbl_en}: {rem_pct}% left{rst_str}{age5}"),
             "tip2": SEP.join(parts) + CLICK,
         })
     else:
@@ -1787,10 +1863,15 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
             "tip2": T(f"24時間 {fmt_tokens(tok_24h)} トークン", f"24h {fmt_tokens(tok_24h)} tokens") + CLICK,
         })
 
-    # 3) その他スロット（追加クレジット残高を最高残高比の残り%リングで表示）
+    # 3) その他スロット（追加クレジット残高、またはモデル別の別枠プールがあれば表示）
     if has_balance and credits_bal is not None:
         base_cr = max(peak_bal, credits_bal, 1.0)
         rem_cr = max(0, min(100, round((credits_bal / base_cr) * 100.0)))
+        ep_note = (
+            T(f"別枠({codex_extra_pool['name']}) 残{codex_extra_pool['rem']}%・", f"pool({codex_extra_pool['name']}) {codex_extra_pool['rem']}% left · ")
+            if codex_extra_pool
+            else ""
+        )
         views.append({
             "key": "extra",
             "slot": "extra",
@@ -1801,7 +1882,27 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
             "status": rem_status(rem_cr),
             "stale": is_stale,
             "tip1": T(f"Codex{plan_tag}  追加クレジット 残り {rem_cr}%（{credits_bal:,.0f} / {base_cr:,.0f}）", f"Codex{plan_tag}  extra credits: {rem_cr}% left ({credits_bal:,.0f} / {base_cr:,.0f})"),
-            "tip2": T("週間枠を使い切ってもこの残高から稼働（過去最大残高比）", "used after weekly limit (vs peak balance)") + CLICK,
+            "tip2": ep_note + T("週間枠を使い切ってもこの残高から稼働（過去最大残高比）", "used after weekly limit (vs peak balance)") + CLICK,
+        })
+    elif codex_extra_pool is not None:
+        ep_rem = codex_extra_pool["rem"]
+        ep_rst = codex_extra_pool.get("resets_at")
+        ep_passed = bool(isinstance(ep_rst, (int, float)) and ep_rst > 0 and now >= float(ep_rst))
+        ep_rst_s = T("（リセット済み）", " (reset)") if ep_passed else (
+            T(f"（{fmt_jst(ep_rst)} に戻る）", f" (resets {fmt_jst(ep_rst)})") if ep_rst else ""
+        )
+        ep_name = codex_extra_pool["name"]
+        views.append({
+            "key": "extra",
+            "slot": "extra",
+            "sub": with_stale_sub(ep_name[:6], is_stale and not ep_passed),
+            "mode": "percent",
+            "percent": ep_rem,
+            "center": f"{ep_rem}%",
+            "status": rem_status(ep_rem),
+            "stale": is_stale and not ep_passed,
+            "tip1": T(f"Codex{plan_tag}  別枠({ep_name}) 残り {ep_rem}%{ep_rst_s}", f"Codex{plan_tag}  Pool({ep_name}): {ep_rem}% left{ep_rst_s}"),
+            "tip2": (rec_note + CLICK) if rec_note else (T(f"24時間 {fmt_tokens(tok_24h)} トークン", f"24h {fmt_tokens(tok_24h)} tokens") + CLICK),
         })
     else:
         views.append({
@@ -1825,19 +1926,25 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
 
 
 def gemini_model_rates(model):
-    """Antigravity / Gemini モデルの100万トークンあたり目安単価（入力, キャッシュ読込, 出力 USD）"""
+    """Antigravity / Gemini モデルの100万トークンあたり目安単価（入力, キャッシュ読込, 出力 USD）。世代番号に依存しない。"""
     m = str(model or "").lower()
     if "opus" in m:
         return (5.0, 0.50, 25.0)
     if "sonnet" in m:
         return (3.0, 0.30, 15.0)
+    if "haiku" in m:
+        return (1.0, 0.10, 5.0)
+    if re.search(r"(?:^|[-_/\s])(?:flash-lite|lite|mini|nano)(?:$|[-_/\s])", m):
+        return (0.15, 0.015, 0.60)
     if "flash" in m:
         return (0.30, 0.03, 2.50)
     if "hydrogen" in m or "argon" in m:
         return (1.25, 0.125, 10.0)
-    if "carbon" in m:
+    if "carbon" in m or "ultra" in m:
         return (4.0, 0.20, 20.0)
-    # neon / pro 系の既定（Gemini 4 Neon 公式単価: 入力$3・キャッシュ$0.15・出力$15）
+    if "gpt-" in m or "codex" in m:
+        return (2.5, 0.25, 10.0)
+    # neon / pro 系の既定（Gemini Pro/Neon 目安単価）
     return (3.0, 0.15, 15.0)
 
 
@@ -2048,14 +2155,19 @@ _ANSI_ESCAPE_RE = re.compile(
 )
 
 
+_AGY_WEEK_HDR_RE = re.compile(r"(?:\b(?:weekly|7[- ]?day)\b|週間)[^\n]{0,30}(?:limit|quota|remaining|枠)", re.I)
+_AGY_SHORT_HDR_RE = re.compile(r"(?:\b(?:five[- ]?hour|5[- ]?hour|5h|daily|24[- ]?hour|24h|hourly|1[- ]?hour)\b|5時間|1日|24時間)[^\n]{0,30}(?:limit|quota|remaining|枠)", re.I)
+_AGY_GROUP_HDR_RE = re.compile(r"(?m)^\s*([A-Z][A-Z0-9 /&+\-]{2,40}\s+MODELS)\s*$")
+
+
 def _parse_agy_quota_block(block, now):
-    """Models & Quota の1グループ分から Weekly / Five Hour の残り%とリセット時刻を抜く。"""
+    """Models & Quota の1グループ分から 週間 / 短期（5時間・日次等）の残り%とリセット時刻をゆるく抜く。"""
     def _extract(sub):
         if not sub:
             return None, None
         m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", sub)
         rem = max(0.0, min(100.0, float(m_pct.group(1)))) if m_pct else None
-        m_rst = re.search(r"Refreshes in\s+([0-9dhms ]+)", sub, re.I)
+        m_rst = re.search(r"(?:refreshes?|resets?)\s+in\s+([0-9dhms ]+)", sub, re.I)
         resets_at = None
         if m_rst:
             dur = _parse_duration_sec(m_rst.group(1).strip())
@@ -2063,8 +2175,10 @@ def _parse_agy_quota_block(block, now):
                 resets_at = now + dur
         return rem, resets_at
 
-    idx_w = block.find("Weekly Limit Remaining")
-    idx_5 = block.find("Five Hour Limit Remaining")
+    mw = _AGY_WEEK_HDR_RE.search(block)
+    m5 = _AGY_SHORT_HDR_RE.search(block)
+    idx_w = mw.start() if mw else -1
+    idx_5 = m5.start() if m5 else -1
     w_sub = ""
     h5_sub = ""
     if idx_w >= 0:
@@ -2079,7 +2193,7 @@ def _parse_agy_quota_block(block, now):
 
 
 def _parse_agy_usage_output(raw_text, now):
-    """Antigravity CLI (`agy`) の `/usage` 画面出力から公式の残り%・リセット時刻・プラン名を抜く。"""
+    """Antigravity CLI (`agy`) の `/usage` 画面出力から公式の残り%・リセット時刻・プラン名・全グループを抜く。"""
     if not raw_text:
         return None
     clean = _ANSI_ESCAPE_RE.sub(" ", raw_text)
@@ -2098,27 +2212,74 @@ def _parse_agy_usage_output(raw_text, now):
             break
 
     def _extract_from(src):
-        idx_gem = src.find("GEMINI MODELS")
-        if idx_gem < 0:
-            return None
-        idx_cg = src.find("CLAUDE AND GPT MODELS", idx_gem)
-        idx_tail = src.find("Within each group", idx_gem)
+        idx_tail = src.find("Within each group")
+        body = src[:idx_tail] if idx_tail >= 0 else src
 
-        gem_end = len(src)
-        for cand in (idx_cg, idx_tail):
-            if cand > idx_gem and cand < gem_end:
-                gem_end = cand
-        gem_block = src[idx_gem:gem_end]
-        g_w_rem, g_w_rst, g_5_rem, g_5_rst = _parse_agy_quota_block(gem_block, now)
+        # 汎用セクション分割: "GEMINI MODELS", "CLAUDE AND GPT MODELS", 将来の第3・第4グループも全部拾う
+        matches = list(_AGY_GROUP_HDR_RE.finditer(body))
+        sections = []
+        if matches:
+            for k, m in enumerate(matches):
+                start = m.start()
+                end = matches[k + 1].start() if k + 1 < len(matches) else len(body)
+                sections.append((m.group(1).strip(), body[start:end]))
+        else:
+            # 改行が潰れた clean 用のフォールバック（既知見出し＋汎用 MODELS 見出し）
+            inline_matches = list(re.finditer(r"\b((?:GEMINI|CLAUDE(?:\s+AND\s+GPT)?|THIRD[- ]PARTY|OTHER|VIDEO|IMAGE|[A-Z0-9]{2,15}(?:\s+[A-Z0-9&+/]{2,15}){0,3})\s+MODELS)\b", body))
+            for k, m in enumerate(inline_matches):
+                start = m.start()
+                end = inline_matches[k + 1].start() if k + 1 < len(inline_matches) else len(body)
+                sections.append((m.group(1).strip(), body[start:end]))
 
-        cg_w_rem = cg_w_rst = cg_5_rem = cg_5_rst = None
-        if idx_cg >= 0:
-            cg_end = idx_tail if idx_tail > idx_cg else len(src)
-            cg_block = src[idx_cg:cg_end]
-            cg_w_rem, cg_w_rst, cg_5_rem, cg_5_rst = _parse_agy_quota_block(cg_block, now)
+        if not sections:
+            # 見出し名が大きく変わっても、Weekly / Five Hour の枠自体があればメイン枠として拾う
+            g_w_rem, g_w_rst, g_5_rem, g_5_rst = _parse_agy_quota_block(body, now)
+            if g_w_rem is None and g_5_rem is None:
+                return None
+            return {
+                "at": now,
+                "plan_name": plan_name,
+                "gemini_5h_rem": g_5_rem,
+                "gemini_5h_resets_at": g_5_rst,
+                "gemini_week_rem": g_w_rem,
+                "gemini_week_resets_at": g_w_rst,
+                "cg_5h_rem": None,
+                "cg_5h_resets_at": None,
+                "cg_week_rem": None,
+                "cg_week_resets_at": None,
+                "extra_groups": [],
+            }
+
+        g_w_rem = g_w_rst = g_5_rem = g_5_rst = None
+        extra_groups = []
+        for gname, gblock in sections:
+            w_rem, w_rst, h5_rem, h5_rst = _parse_agy_quota_block(gblock, now)
+            if w_rem is None and h5_rem is None:
+                continue
+            if "GEMINI" in gname.upper() and g_w_rem is None and g_5_rem is None:
+                g_w_rem, g_w_rst, g_5_rem, g_5_rst = w_rem, w_rst, h5_rem, h5_rst
+            else:
+                short_name = re.sub(r"\s+MODELS$", "", gname, flags=re.I).strip().title()
+                short_name = re.sub(r"\s+And\s+Gpt\b", "・GPT", short_name)
+                short_name = re.sub(r"\s+And\s+", "・", short_name)
+                extra_groups.append({
+                    "name": short_name,
+                    "week_rem": w_rem,
+                    "week_resets_at": w_rst,
+                    "five_rem": h5_rem,
+                    "five_resets_at": h5_rst,
+                })
 
         if g_w_rem is None and g_5_rem is None:
             return None
+
+        # 既存互換のため最も残りが少ない別枠を cg_* フィールドにも代表格納する
+        def _eg_min(eg):
+            vals = [v for v in (eg.get("week_rem"), eg.get("five_rem")) if isinstance(v, (int, float))]
+            return min(vals) if vals else 101.0
+
+        extra_groups.sort(key=_eg_min)
+        top_eg = extra_groups[0] if extra_groups else None
         return {
             "at": now,
             "plan_name": plan_name,
@@ -2126,10 +2287,11 @@ def _parse_agy_usage_output(raw_text, now):
             "gemini_5h_resets_at": g_5_rst,
             "gemini_week_rem": g_w_rem,
             "gemini_week_resets_at": g_w_rst,
-            "cg_5h_rem": cg_5_rem,
-            "cg_5h_resets_at": cg_5_rst,
-            "cg_week_rem": cg_w_rem,
-            "cg_week_resets_at": cg_w_rst,
+            "cg_5h_rem": top_eg["five_rem"] if top_eg else None,
+            "cg_5h_resets_at": top_eg["five_resets_at"] if top_eg else None,
+            "cg_week_rem": top_eg["week_rem"] if top_eg else None,
+            "cg_week_resets_at": top_eg["week_resets_at"] if top_eg else None,
+            "extra_groups": extra_groups,
         }
 
     # VT100 再構築画面を優先し、取りこぼした項目だけ生ストリーム側で補完する
@@ -2138,7 +2300,10 @@ def _parse_agy_usage_output(raw_text, now):
     if vt_res and cl_res:
         merged = dict(vt_res)
         for k, v in cl_res.items():
-            if merged.get(k) is None and v is not None:
+            if k == "extra_groups":
+                if len(v or []) > len(merged.get(k) or []):
+                    merged[k] = v
+            elif merged.get(k) is None and v is not None:
                 merged[k] = v
         return merged
     return vt_res or cl_res
@@ -2296,19 +2461,21 @@ def _probe_gemini_usage(now, cache, cfg, force=False):
             except Exception:
                 pass
 
-    parsed = _parse_agy_usage_output(buf.decode("utf-8", errors="ignore"), now)
+    raw_out = buf.decode("utf-8", errors="ignore")
+    parsed = _parse_agy_usage_output(raw_out, now)
     if parsed:
-        cache["gemini_official_usage_v1"] = {"at": now, "data": parsed}
+        cache["gemini_official_usage_v1"] = {"at": now, "data": parsed, "parse_error": False}
         return parsed
 
-    cache["gemini_official_usage_v1"] = {**c, "retry_after": now + 300}
+    saw_quota_screen = ("quota" in raw_out.lower() or "limit" in raw_out.lower() or "%" in raw_out) and len(raw_out) > 200
+    cache["gemini_official_usage_v1"] = {**c, "retry_after": now + 300, "parse_error": bool(saw_quota_screen)}
     if cached_data and c.get("at") and (now - float(c["at"])) < 3600:
         return cached_data
     return None
 
 
 def _probe_gemini_plan(now, cache, force=False):
-    """公式 CLI の `agy models` から現在の Google AI プランを推定する（30分キャッシュ）。"""
+    """公式 CLI の `agy models` から現在の Google AI プランを推定する（30分キャッシュ・世代番号に依存しない）。"""
     c = cache.get("gemini_plan_probe_v1") or {}
     if not force and c.get("plan") in GEMINI_PLANS:
         ttl = 300 if c.get("fallback") else 1800
@@ -2326,13 +2493,14 @@ def _probe_gemini_plan(now, cache, force=False):
         txt = ((r.stdout or "") + "\n" + (r.stderr or "")).lower()
         detected = None
         if r.returncode == 0 and txt.strip():
-            if "gemini-4-carbon" in txt or "g1-ultra" in txt or "orchestrator-ultra" in txt:
+            # 世代番号（gemini-4-* / gemini-5-* / g1-* / g2-* 等）が変わっても追従できるよう名称パターンで判定
+            if re.search(r"(?:gemini-\d[\w.-]*carbon|g\d+-ultra|orchestrator-ultra|\bcarbon\b|google ai ultra)", txt):
                 detected = "ultra"
-            elif "gemini-4-neon" in txt or "g1-pro" in txt:
+            elif re.search(r"(?:gemini-\d[\w.-]*(?:neon|pro)|g\d+-pro|\bneon\b|google ai pro)", txt):
                 detected = "pro"
-            elif "gemini-4-hydrogen" in txt:
+            elif re.search(r"(?:gemini-\d[\w.-]*(?:hydrogen|plus)|google ai plus|\bhydrogen\b)", txt):
                 detected = "plus"
-            elif "gemini-" in txt:
+            elif "gemini" in txt:
                 detected = "free"
         if detected:
             cache["gemini_plan_probe_v1"] = {"at": now, "plan": detected, "fallback": False}
@@ -2663,6 +2831,9 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "tip2": T(f"消費 {fmt_tokens(t5)} トークン（{plan_hint}）", f"{fmt_tokens(t5)} tokens used ({plan_hint})") + CLICK,
         }
 
+    gm_parse_err = bool((cache.get("gemini_official_usage_v1") or {}).get("parse_error")) and not has_official
+    fmt_warn = T("・公式画面の形式変更の可能性", " · official UI format may have changed") if gm_parse_err else ""
+
     def make_est_view(key, slot, sub, title, usd, cap, tok):
         used_pct = min(100.0, (usd / cap) * 100.0) if cap > 0 else 0.0
         rem = max(0, round(100.0 - used_pct))
@@ -2675,7 +2846,7 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "center": f"{rem}%",
             "status": rem_status(rem),
             "tip1": T(f"Gemini{est_tag}  {title} 残り 約{rem}%（目安 ${usd:.2f} / ${cap:.0f}）", f"Gemini{est_tag}  {title}: ~{rem}% left (est. ${usd:.2f} / ${cap:.0f})"),
-            "tip2": T(f"消費 {fmt_tokens(tok)} トークン（{plan_hint}）", f"{fmt_tokens(tok)} tokens used ({plan_hint})") + CLICK,
+            "tip2": T(f"消費 {fmt_tokens(tok)} トークン（{plan_hint}{fmt_warn}）", f"{fmt_tokens(tok)} tokens used ({plan_hint}{fmt_warn})") + CLICK,
         }
 
     # 週間ビュー: 公式 `/usage` が取れたら実測値を最優先
@@ -2730,6 +2901,9 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             cg_rst_s = T(f"（{fmt_jst(cg_rst)} に戻る）", f" (resets {fmt_jst(cg_rst)})") if cg_rst else ""
         stale_cg = off_stale and not cg_rst_passed
         age_cg = off_age_tag if stale_cg else ""
+        extra_groups = official.get("extra_groups") if isinstance(official.get("extra_groups"), list) else []
+        top_gname = extra_groups[0].get("name") if extra_groups else None
+        cg_title = top_gname or "Claude・GPT"
         cg_parts = []
         if has_cg_w and official.get("cg_5h_rem") is not None:
             cg5_rst = official.get("cg_5h_resets_at")
@@ -2737,7 +2911,15 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             cg5_f = 100.0 if cg5_passed else max(0.0, min(100.0, float(official["cg_5h_rem"])))
             cg5_rst_note = T(f"（{fmt_jst(cg5_rst)}戻）", f" (resets {fmt_jst(cg5_rst)})") if (cg5_rst and not cg5_passed) else ""
             cg_parts.append(T(f"5時間 残り {cg5_f:.1f}%{cg5_rst_note}", f"5h {cg5_f:.1f}% left{cg5_rst_note}"))
-        cg_parts.append(T("契約内の Claude・GPT 別枠", "Claude/GPT pool in same plan"))
+        if len(extra_groups) > 1:
+            others = []
+            for og in extra_groups[1:3]:
+                oraw = og.get("week_rem") if og.get("week_rem") is not None else og.get("five_rem")
+                if isinstance(oraw, (int, float)):
+                    others.append(f"{og.get('name', 'Other')} {round(oraw)}%")
+            if others:
+                cg_parts.append(T("ほか " + "・".join(others), "also " + ", ".join(others)))
+        cg_parts.append(T(f"契約内の {cg_title} 別枠", f"{cg_title} pool in same plan"))
         if rec_note:
             cg_parts.append(rec_note)
         cg_label = T("週間", "Week") if has_cg_w else T("5時間", "5h")
@@ -2751,7 +2933,7 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "center": f"{cg_main_rem}%",
             "status": rem_status(cg_main_rem),
             "stale": stale_cg,
-            "tip1": T(f"Gemini契約内 Claude・GPT  {cg_label} 残り {cg_main_f:.1f}%{cg_rst_s}{age_cg}", f"Gemini plan Claude/GPT  {cg_label}: {cg_main_f:.1f}% left{cg_rst_s}{age_cg}"),
+            "tip1": T(f"Gemini契約内 {cg_title}  {cg_label} 残り {cg_main_f:.1f}%{cg_rst_s}{age_cg}", f"Gemini plan {cg_title}  {cg_label}: {cg_main_f:.1f}% left{cg_rst_s}{age_cg}"),
             "tip2": SEP.join(cg_parts) + CLICK,
         })
     else:
@@ -2776,8 +2958,17 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
         "views": views,
     }
 
+def _opencode_db_path():
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        cand = os.path.join(xdg, "opencode", "opencode.db")
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(HOME, ".local", "share", "opencode", "opencode.db")
+
+
 def collect_opencode_db(now, cache=None):
-    dbp = os.path.join(HOME, ".local", "share", "opencode", "opencode.db")
+    dbp = _opencode_db_path()
     if not os.path.isfile(dbp):
         return 0.0, 0.0, 0.0
     try:
@@ -2798,7 +2989,7 @@ def collect_opencode_db(now, cache=None):
         else:
             con = None
             try:
-                con = sqlite3.connect(dbp, timeout=2.0)
+                con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=2.0)
                 con.execute("PRAGMA query_only = ON")
                 rows = con.execute(
                     "SELECT time_created, data FROM message WHERE time_created >= ?",
@@ -3108,7 +3299,7 @@ def main():
         "gemini": bool(glob.glob(os.path.join(HOME, ".gemini", "antigravity*", "brain")))
         or bool(glob.glob(os.path.join(HOME, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain")))
         or os.path.isfile(os.path.join(HOME, ".config", "aos", "gemini-usage.jsonl")),
-        "opencode": os.path.isfile(os.path.join(HOME, ".local", "share", "opencode", "opencode.db"))
+        "opencode": os.path.isfile(_opencode_db_path())
         or aos.get("go_30d", 0) > 0,
     }
     for it in items:
