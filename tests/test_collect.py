@@ -267,6 +267,117 @@ class TestCollectFixes(unittest.TestCase):
             finally:
                 collect.CACHE_PATH = orig_cache
 
+    def test_save_cache_locked_honors_deleted_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_cache = collect.CACHE_PATH
+            orig_lock = collect.CACHE_LOCK_PATH
+            try:
+                collect.CACHE_PATH = os.path.join(td, "file-cache.json")
+                collect.CACHE_LOCK_PATH = os.path.join(td, "file-cache.lock")
+                collect.save_cache({"keep": 1, "stale_key": "old", "aos_usage_v2": {"old": True}})
+                c = collect.load_cache()
+                collect._mark_cache_deleted(c, "stale_key")
+                c["fresh"] = 2
+                collect.save_cache_locked(c)
+                loaded = collect.load_cache()
+                self.assertEqual(loaded.get("keep"), 1)
+                self.assertEqual(loaded.get("fresh"), 2)
+                self.assertNotIn("stale_key", loaded)
+                self.assertNotIn("aos_usage_v2", loaded)
+                self.assertNotIn("_deleted_keys", loaded)
+            finally:
+                collect.CACHE_PATH = orig_cache
+                collect.CACHE_LOCK_PATH = orig_lock
+
+    def test_aos_usage_reads_archive_recent_and_staged(self):
+        with tempfile.TemporaryDirectory() as td:
+            now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc).timestamp()
+            cur_path = os.path.join(td, "claude-usage.jsonl")
+            arch_dir = os.path.join(td, "archive")
+            os.makedirs(arch_dir, exist_ok=True)
+            recent_path = os.path.join(arch_dir, "claude-usage-recent-20261201-123.jsonl")
+            staged_path = os.path.join(arch_dir, "claude-usage-staged-20261201-456.jsonl")
+
+            # 現行ファイルが空でも archive/recent と staged から直近30日分が透過集計されること
+            with open(cur_path, "w", encoding="utf-8") as f:
+                f.write("")
+            with open(recent_path, "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "at": "2026-11-29T08:00:00.000Z",
+                    "model": "grok-4.7",
+                    "go_allowance_usd": 1.5,
+                }) + "\n")
+                f.write(json.dumps({
+                    "at": "2026-11-15T08:00:00.000Z",
+                    "model": "grok-4.7",
+                    "go_allowance_usd": 4.0,
+                }) + "\n")
+            with open(staged_path, "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "at": "2026-12-01T08:00:00.000Z",
+                    "model": "grok-4.7",
+                    "go_allowance_usd": 0.5,
+                }) + "\n")
+
+            cache = {}
+            res1 = collect.collect_aos_usage(now, cache=cache, usage_path=cur_path)
+            self.assertAlmostEqual(res1["go_5h"], 0.5, places=4)
+            self.assertAlmostEqual(res1["go_7d"], 2.0, places=4)
+            self.assertAlmostEqual(res1["go_30d"], 6.0, places=4)
+
+            # 現行ファイルへ新規追記されても二重計上せず差分だけ加算されること
+            with open(cur_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "at": "2026-12-01T08:30:00.000Z",
+                    "model": "grok-4.7",
+                    "go_allowance_usd": 0.25,
+                }) + "\n")
+            res2 = collect.collect_aos_usage(now, cache=cache, usage_path=cur_path)
+            self.assertAlmostEqual(res2["go_5h"], 0.75, places=4)
+            self.assertAlmostEqual(res2["go_7d"], 2.25, places=4)
+            self.assertAlmostEqual(res2["go_30d"], 6.25, places=4)
+
+    def test_claude_sub_off_shows_stopped_not_100pct(self):
+        now = 1796117000.0
+        aos = {"claude_5h_tok": 0, "claude_5h_usd": 0.0, "claude_24h_tok": 0, "claude_24h_usd": 0.0}
+        res = collect.collect_claude(now, aos, {}, cfg={"claude_oauth": False}, official_override=None, skip_probe=True, sub_off=True)
+        self.assertTrue(res.get("sub_off"))
+        for v in res["views"]:
+            self.assertIsNone(v["percent"])
+            self.assertEqual(v["status"], "none")
+            self.assertEqual(v["center"], "—")
+            self.assertIn(v["sub"], ("停止中", "Off"))
+
+    def test_gemini_official_without_banner_uses_cached_plan_without_reprobe(self):
+        now = 1796117000.0
+        official = {
+            "at": now,
+            "plan_name": None,
+            "gemini_5h_rem": 70.0,
+            "gemini_5h_resets_at": now + 3600,
+            "gemini_week_rem": 90.0,
+            "gemini_week_resets_at": now + 86400 * 5,
+            "cg_week_rem": 0.0,
+            "cg_week_resets_at": now + 86400,
+            "cg_5h_rem": None,
+            "cg_5h_resets_at": None,
+            "extra_groups": [],
+        }
+        cache = {
+            "gemini_plan_probe_v1": {"at": 0, "plan": "ultra", "fallback": False},
+            "gemini_tx_snap": {"at": now, "off_5h_start": int(official["gemini_5h_resets_at"] - 5 * 3600), "t5": 0, "t7": 0, "u5": 0.0, "u7": 0.0, "latest_ev_ts": 0.0},
+        }
+        orig_probe = collect._probe_gemini_plan
+        try:
+            def _fail_if_called(*args, **kwargs):
+                raise AssertionError("_probe_gemini_plan should not be called when official usage succeeded with cached plan")
+            collect._probe_gemini_plan = _fail_if_called
+            res = collect.collect_gemini(now, {}, cache=cache, force_plan=True, official_override=official)
+            self.assertEqual(res["plan"], "ultra")
+            self.assertEqual(res["plan_label"], "Google AI Ultra")
+        finally:
+            collect._probe_gemini_plan = orig_probe
+
 
 if __name__ == "__main__":
     unittest.main()

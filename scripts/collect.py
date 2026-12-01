@@ -146,12 +146,26 @@ def load_cache():
     return {}
 
 
+def _mark_cache_deleted(cache, key):
+    """save_cache_locked 時のディスク側マージでも確実に消すため削除キーを記録する。"""
+    if not isinstance(cache, dict):
+        return
+    cache.pop(key, None)
+    dels = cache.get("_deleted_keys")
+    if not isinstance(dels, list):
+        dels = []
+        cache["_deleted_keys"] = dels
+    if key not in dels:
+        dels.append(key)
+
+
 def save_cache(cache):
     try:
         # 旧バージョンの巨大キャッシュを掃除
-        for old_k in ("gemini_tx_v1", "gemini_tx_v2", "codex", "aos_usage_v1"):
+        for old_k in ("gemini_tx_v1", "gemini_tx_v2", "codex", "aos_usage_v1", "aos_usage_v2"):
             cache.pop(old_k, None)
         prev_len = cache.pop("_prev_raw_len", None)
+        cache.pop("_deleted_keys", None)
         body = json.dumps(cache, separators=(",", ":"))
         if prev_len == len(body) and os.path.isfile(CACHE_PATH):
             try:
@@ -169,15 +183,22 @@ def save_cache(cache):
         pass
 
 
-def save_cache_locked(cache):
+def save_cache_locked(cache, deleted_keys=None):
     """短時間ロック下で最新キャッシュとマージ保存し、並列実行による巻き戻りを防ぐ。"""
     lf = _acquire_cache_lock()
     try:
         disk = load_cache()
         disk.pop("_prev_raw_len", None)
+        disk.pop("_deleted_keys", None)
         merged = dict(disk)
+        dels = set(deleted_keys or ())
+        if isinstance(cache.get("_deleted_keys"), list):
+            dels.update(k for k in cache["_deleted_keys"] if isinstance(k, str))
+        for k in dels:
+            if k not in cache:
+                merged.pop(k, None)
         for k, v in cache.items():
-            if k == "_prev_raw_len":
+            if k in ("_prev_raw_len", "_deleted_keys"):
                 continue
             merged[k] = v
         if "_prev_raw_len" in cache:
@@ -292,9 +313,30 @@ def read_tail_lines(path, max_bytes):
         return []
 
 
-def collect_aos_usage(now, cache=None):
-    """~/.config/aos/claude-usage.jsonl から Claude 5h/24h/7d/30d と OpenCode Go 5h/7d/30d を増分キャッシュで高速集計する。"""
-    p = os.path.join(HOME, ".config", "aos", "claude-usage.jsonl")
+def _aos_usage_paths(usage_path, now):
+    """現行 claude-usage.jsonl と、直近35日以内の無損失アーカイブ（recent / staged）を返す。"""
+    paths = []
+    d = os.path.dirname(usage_path)
+    stem = os.path.splitext(os.path.basename(usage_path))[0]
+    arch_dir = os.path.join(d, "archive")
+    cutoff_mtime = now - 40 * 86400
+    if os.path.isdir(arch_dir):
+        for pat in (f"{stem}-recent-*.jsonl", f"{stem}-staged-*.jsonl"):
+            for fp in sorted(glob.glob(os.path.join(arch_dir, pat))):
+                try:
+                    if os.stat(fp).st_mtime >= cutoff_mtime:
+                        paths.append(fp)
+                except Exception:
+                    continue
+    if os.path.isfile(usage_path):
+        paths.append(usage_path)
+    return paths
+
+
+def collect_aos_usage(now, cache=None, usage_path=None):
+    """~/.config/aos/claude-usage.jsonl（および archive 配下の recent/staged 退避ファイル）から
+    Claude 5h/24h/7d/30d と OpenCode Go 5h/7d/30d をファイル単位の増分キャッシュで高速集計する。"""
+    p = usage_path or os.path.join(HOME, ".config", "aos", "claude-usage.jsonl")
     empty = {
         "claude_5h_tok": 0, "claude_5h_usd": 0.0,
         "claude_24h_tok": 0, "claude_24h_usd": 0.0,
@@ -303,11 +345,8 @@ def collect_aos_usage(now, cache=None):
         "claude_hours": {},
         "go_5h": 0.0, "go_7d": 0.0, "go_30d": 0.0, "go_unknown_7d": 0,
     }
-    if not os.path.isfile(p):
-        return empty
-    try:
-        st = os.stat(p)
-    except Exception:
+    target_paths = _aos_usage_paths(p, now)
+    if not target_paths:
         return empty
 
     cutoff_30d = now - 30 * 86400
@@ -316,127 +355,158 @@ def collect_aos_usage(now, cache=None):
     cutoff_5h = now - 5 * 3600
     cutoff_hour_30d = int(cutoff_30d // 3600) * 3600
 
-    c = cache.get("aos_usage_v2") if isinstance(cache, dict) else None
-    if isinstance(c, dict) and c.get("ino") == st.st_ino and isinstance(c.get("offset"), int) and 0 <= c["offset"] <= st.st_size:
-        offset = c["offset"]
-        go_rows = [r for r in (c.get("go_rows") or []) if r[0] >= cutoff_30d]
-        go_unk_rows = [t for t in (c.get("go_unk_rows") or []) if t >= cutoff_7d]
-        cl_recent = [r for r in (c.get("cl_recent") or []) if r[0] >= cutoff_24h]
-        cl_hours = {k: v for k, v in (c.get("cl_hours") or {}).items() if int(k) >= cutoff_hour_30d}
-        seen_order = list(c.get("seen_ids") or [])
-        seen = set(seen_order)
-    else:
-        offset = 0
-        go_rows = []
-        go_unk_rows = []
-        cl_recent = []
-        cl_hours = {}
-        seen_order = []
-        seen = set()
-
+    c_all = cache.get("aos_usage_v3") if isinstance(cache, dict) else None
+    files_cache = dict(c_all.get("files") or {}) if isinstance(c_all, dict) else {}
     go_keywords = ("go_allowance_usd", "grok-", "glm-", "kimi-", "qwen", "minimax", "deepseek")
 
-    new_offset = offset
-    if st.st_size > offset:
+    active_paths = set()
+    all_go_rows = []
+    all_go_unk_rows = []
+    all_cl_recent = []
+    all_cl_hours = {}
+
+    for fp in target_paths:
         try:
-            with open(p, "rb") as f:
-                f.seek(offset)
-                raw = f.read()
-            last_nl = raw.rfind(b"\n")
-            if last_nl >= 0:
-                chunk = raw[:last_nl + 1]
-                new_offset = offset + len(chunk)
-                for line in chunk.decode("utf-8", errors="ignore").splitlines():
-                    if not line:
-                        continue
-                    has_go = any(k in line for k in go_keywords)
-                    has_cl = ("claude" in line.lower()) or ("estimated_usd" in line)
-                    if not has_go and not has_cl:
-                        continue
-                    try:
-                        r = json.loads(line)
-                    except Exception:
-                        continue
-                    if not isinstance(r, dict):
-                        continue
-                    rid = r.get("id")
-                    if rid:
-                        if rid in seen:
-                            continue
-                        seen.add(rid)
-                        seen_order.append(rid)
-                    at = parse_iso(r.get("at"))
-                    if at is None:
-                        continue
-                    age = now - at
-                    if age < -300 or age > 30 * 86400:
-                        continue
-
-                    go_a = r.get("go_allowance_usd")
-                    if go_a is not None:
-                        try:
-                            val = float(go_a)
-                            if val >= 0:
-                                go_rows.append([int(at), val])
-                        except Exception:
-                            pass
-                    elif has_go and at >= cutoff_7d:
-                        model = str(r.get("model") or "")
-                        if any(k in model for k in ("grok-", "glm-", "kimi-", "qwen", "minimax", "deepseek")):
-                            if r.get("ok") or r.get("tokens"):
-                                go_unk_rows.append(int(at))
-
-                    if has_cl:
-                        model = str(r.get("model") or "")
-                        actual = r.get("actualModels") or []
-                        is_claude = (
-                            "claude" in model.lower()
-                            or any("claude" in str(m).lower() for m in actual)
-                            or (r.get("estimated_usd") is not None and not model.startswith("gpt-"))
-                        )
-                        if is_claude:
-                            t = r.get("tokens")
-                            tok = 0
-                            if isinstance(t, dict):
-                                tok = (
-                                    int(t.get("input") or 0)
-                                    + int(t.get("cache_read") or 0)
-                                    + int(t.get("cache_write") or 0)
-                                    + int(t.get("output") or 0)
-                                )
-                            usd = r.get("estimated_usd")
-                            usd_val = float(usd) if isinstance(usd, (int, float)) and usd >= 0 else 0.0
-                            if tok > 0 or usd_val > 0:
-                                hk = str(int(at // 3600) * 3600)
-                                cur = cl_hours.get(hk)
-                                if cur is None:
-                                    cl_hours[hk] = [tok, round(usd_val, 6)]
-                                else:
-                                    cur[0] += tok
-                                    cur[1] = round(cur[1] + usd_val, 6)
-                                if at >= cutoff_24h:
-                                    cl_recent.append([int(at), tok, usd_val])
+            st = os.stat(fp)
         except Exception:
-            pass
+            continue
+        active_paths.add(fp)
+        fc = files_cache.get(fp)
+        if isinstance(fc, dict) and fc.get("ino") == st.st_ino and isinstance(fc.get("offset"), int) and 0 <= fc["offset"] <= st.st_size:
+            offset = fc["offset"]
+            go_rows = [r for r in (fc.get("go_rows") or []) if r[0] >= cutoff_30d]
+            go_unk_rows = [t for t in (fc.get("go_unk_rows") or []) if t >= cutoff_7d]
+            cl_recent = [r for r in (fc.get("cl_recent") or []) if r[0] >= cutoff_24h]
+            cl_hours = {k: list(v) for k, v in (fc.get("cl_hours") or {}).items() if int(k) >= cutoff_hour_30d}
+            seen_order = list(fc.get("seen_ids") or [])
+            seen = set(seen_order)
+        else:
+            offset = 0
+            go_rows = []
+            go_unk_rows = []
+            cl_recent = []
+            cl_hours = {}
+            seen_order = []
+            seen = set()
 
-    if isinstance(cache, dict):
-        seen_list = seen_order[-4000:]
-        cache["aos_usage_v2"] = {
+        new_offset = offset
+        if st.st_size > offset:
+            try:
+                with open(fp, "rb") as f:
+                    f.seek(offset)
+                    raw = f.read()
+                last_nl = raw.rfind(b"\n")
+                if last_nl >= 0:
+                    chunk = raw[:last_nl + 1]
+                    new_offset = offset + len(chunk)
+                    for line in chunk.decode("utf-8", errors="ignore").splitlines():
+                        if not line:
+                            continue
+                        has_go = any(k in line for k in go_keywords)
+                        has_cl = ("claude" in line.lower()) or ("estimated_usd" in line)
+                        if not has_go and not has_cl:
+                            continue
+                        try:
+                            r = json.loads(line)
+                        except Exception:
+                            continue
+                        if not isinstance(r, dict):
+                            continue
+                        rid = r.get("id")
+                        if rid:
+                            if rid in seen:
+                                continue
+                            seen.add(rid)
+                            seen_order.append(rid)
+                        at = parse_iso(r.get("at"))
+                        if at is None:
+                            continue
+                        age = now - at
+                        if age < -300 or age > 30 * 86400:
+                            continue
+
+                        go_a = r.get("go_allowance_usd")
+                        if go_a is not None:
+                            try:
+                                val = float(go_a)
+                                if val >= 0:
+                                    go_rows.append([int(at), val])
+                            except Exception:
+                                pass
+                        elif has_go and at >= cutoff_7d:
+                            model = str(r.get("model") or "")
+                            if any(k in model for k in ("grok-", "glm-", "kimi-", "qwen", "minimax", "deepseek")):
+                                if r.get("ok") or r.get("tokens"):
+                                    go_unk_rows.append(int(at))
+
+                        if has_cl:
+                            model = str(r.get("model") or "")
+                            actual = r.get("actualModels") or []
+                            is_claude = (
+                                "claude" in model.lower()
+                                or any("claude" in str(m).lower() for m in actual)
+                                or (r.get("estimated_usd") is not None and not model.startswith("gpt-"))
+                            )
+                            if is_claude:
+                                t = r.get("tokens")
+                                tok = 0
+                                if isinstance(t, dict):
+                                    tok = (
+                                        int(t.get("input") or 0)
+                                        + int(t.get("cache_read") or 0)
+                                        + int(t.get("cache_write") or 0)
+                                        + int(t.get("output") or 0)
+                                    )
+                                usd = r.get("estimated_usd")
+                                usd_val = float(usd) if isinstance(usd, (int, float)) and usd >= 0 else 0.0
+                                if tok > 0 or usd_val > 0:
+                                    hk = str(int(at // 3600) * 3600)
+                                    cur = cl_hours.get(hk)
+                                    if cur is None:
+                                        cl_hours[hk] = [tok, round(usd_val, 6)]
+                                    else:
+                                        cur[0] += tok
+                                        cur[1] = round(cur[1] + usd_val, 6)
+                                    if at >= cutoff_24h:
+                                        cl_recent.append([int(at), tok, usd_val])
+            except Exception:
+                pass
+
+        files_cache[fp] = {
             "ino": st.st_ino,
             "offset": new_offset,
             "go_rows": go_rows,
             "go_unk_rows": go_unk_rows,
             "cl_recent": cl_recent,
             "cl_hours": cl_hours,
-            "seen_ids": seen_list,
+            "seen_ids": seen_order[-4000:],
         }
-        cache.pop("aos_usage_v1", None)
+
+        all_go_rows.extend(go_rows)
+        all_go_unk_rows.extend(go_unk_rows)
+        all_cl_recent.extend(cl_recent)
+        for hk, (tok, usd_val) in cl_hours.items():
+            cur = all_cl_hours.get(hk)
+            if cur is None:
+                all_cl_hours[hk] = [tok, round(usd_val, 6)]
+            else:
+                cur[0] += tok
+                cur[1] = round(cur[1] + usd_val, 6)
+
+    for k in list(files_cache.keys()):
+        if k not in active_paths:
+            del files_cache[k]
+
+    if isinstance(cache, dict):
+        cache["aos_usage_v3"] = {"files": files_cache}
+        _mark_cache_deleted(cache, "aos_usage_v1")
+        _mark_cache_deleted(cache, "aos_usage_v2")
 
     claude_5h_tok = 0
     claude_5h_usd = 0.0
     claude_24h_tok = 0
     claude_24h_usd = 0.0
-    for ts, tok, usd_val in cl_recent:
+    for ts, tok, usd_val in all_cl_recent:
         if ts >= cutoff_24h:
             claude_24h_tok += tok
             claude_24h_usd += usd_val
@@ -448,7 +518,7 @@ def collect_aos_usage(now, cache=None):
     claude_7d_usd = 0.0
     claude_30d_tok = 0
     claude_30d_usd = 0.0
-    for hk, (tok, usd_val) in cl_hours.items():
+    for hk, (tok, usd_val) in all_cl_hours.items():
         hts = int(hk)
         if hts >= cutoff_hour_30d:
             claude_30d_tok += tok
@@ -458,14 +528,14 @@ def collect_aos_usage(now, cache=None):
                 claude_7d_usd += usd_val
 
     go_5h = go_7d = go_30d = 0.0
-    for ts, val in go_rows:
+    for ts, val in all_go_rows:
         if ts >= cutoff_30d:
             go_30d += val
             if ts >= cutoff_7d:
                 go_7d += val
             if ts >= cutoff_5h:
                 go_5h += val
-    go_unknown_7d = sum(1 for ts in go_unk_rows if ts >= cutoff_7d)
+    go_unknown_7d = sum(1 for ts in all_go_unk_rows if ts >= cutoff_7d)
 
     return {
         "claude_5h_tok": claude_5h_tok,
@@ -476,7 +546,7 @@ def collect_aos_usage(now, cache=None):
         "claude_7d_usd": claude_7d_usd,
         "claude_30d_tok": claude_30d_tok,
         "claude_30d_usd": claude_30d_usd,
-        "claude_hours": cl_hours,
+        "claude_hours": all_cl_hours,
         "go_5h": go_5h,
         "go_7d": go_7d,
         "go_30d": go_30d,
@@ -1071,10 +1141,55 @@ def _probe_claude_usage(now, cache, cfg, force=False):
 _UNSET = object()
 
 
-def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_override=_UNSET, skip_probe=False):
+def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_override=_UNSET, skip_probe=False, sub_off=None):
     week_path = os.path.join(HOME, ".config", "aos", "claude-week.json")
     limit_path = os.path.join(HOME, ".config", "aos", "claude-limit.json")
     hist_path = os.path.join(HOME, ".config", "aos", "claude-week-history.jsonl")
+    if sub_off is None:
+        sub_off = os.path.isfile(os.path.join(HOME, ".config", "aos", "claude-sub-off"))
+
+    # 単体契約を停止している（claude-sub-off があり公式CLI実測も無い）場合は、古い記録を緑100%で出さず停止中を明示する
+    if sub_off and not isinstance(official_override, dict):
+        chat_5h, chat_24h = collect_claude_projects(now, cache, force=force_probe)
+        tok_5h = max(aos["claude_5h_tok"], chat_5h)
+        tok_24h = max(aos["claude_24h_tok"], chat_24h)
+        off_tip1 = T("Claude 単体契約 停止中（Gemini 契約内の別枠を使用）", "Claude standalone plan off (using Gemini plan pool)")
+        views = [
+            {
+                "key": "5h",
+                "slot": "5h",
+                "sub": T("停止中", "Off"),
+                "mode": "percent",
+                "percent": None,
+                "center": "—",
+                "status": "none",
+                "tip1": off_tip1,
+                "tip2": T(f"直近5時間 {fmt_tokens(tok_5h)}", f"last 5h {fmt_tokens(tok_5h)} tokens") + CLICK,
+            },
+            {
+                "key": "week",
+                "slot": "week",
+                "sub": T("停止中", "Off"),
+                "mode": "percent",
+                "percent": None,
+                "center": "—",
+                "status": "none",
+                "tip1": off_tip1,
+                "tip2": T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens") + usd_note(aos["claude_24h_usd"]) + CLICK,
+            },
+            {
+                "key": "extra",
+                "slot": "extra",
+                "sub": T("停止中", "Off"),
+                "mode": "percent",
+                "percent": None,
+                "center": "—",
+                "status": "none",
+                "tip1": off_tip1,
+                "tip2": T("Gemini の別枠スロットで確認できます", "Check Gemini's extra pool slot") + CLICK,
+            },
+        ]
+        return {"id": "claude", "label": "Claude", "views": views, "plan_label": T("停止中", "Off"), "sub_off": True}
 
     week_used = None
     week_resets = None
@@ -1533,7 +1648,7 @@ def _probe_codex_usage(now, cache, cfg, force=False):
         # 非バッファ os.read + 自前改行分割で select と先読みバッファの不整合（同時到着時のタイムアウト）を防ぐ
         fd = proc.stdout.fileno()
         buf = b""
-        deadline = time.time() + 6.0
+        deadline = time.time() + 12.0
         found = False
         while time.time() < deadline and not found:
             r, _, _ = select.select([fd], [], [], 0.2)
@@ -1750,7 +1865,7 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
     if peak_bal > 0:
         cache["codex_credits_peak"] = peak_bal
     elif force_plan:
-        cache.pop("codex_credits_peak", None)
+        _mark_cache_deleted(cache, "codex_credits_peak")
 
     plan_tag = f" ({plan_label})" if plan_label else ""
     bal_note = T(f"残クレジット {credits_bal:,.0f}", f"credits left {credits_bal:,.0f}") if has_balance else ""
@@ -2387,10 +2502,11 @@ def _probe_gemini_usage(now, cache, cfg, force=False):
         os.close(slave)
 
         t0 = time.time()
-        deadline = t0 + 12.0
+        deadline = t0 + 20.0
         sent = 0
         t_sent = 0.0
         t_ready = None
+        t_not_signed = None
         while time.time() < deadline:
             r, _, _ = select.select([master], [], [], 0.1)
             if r:
@@ -2406,19 +2522,24 @@ def _probe_gemini_usage(now, cache, cfg, force=False):
                 break
             if sent == 0:
                 has_plan_banner = bool(re.search(r"\((?:Google AI|Gemini|Antigravity)[^()\r\n]{1,35}\)", txt, re.I))
+                has_account = bool(re.search(r"[^\s@]+@[^\s@]+\.[^\s@]+", txt))
                 if "? for shortcuts" in txt or "esc to dismiss" in txt:
                     if t_ready is None:
                         t_ready = time.time()
-                    # ログイン完了後に描かれる公式プラン名バナーが出るまで最大 2.2 秒待ってから /usage を送る
-                    if has_plan_banner or (time.time() - t_ready) >= 2.2:
+                    # ログイン完了後に描かれる公式プラン名バナーが出るまで最大 3.0 秒待ってから /usage を送る
+                    if has_plan_banner or (time.time() - t_ready) >= 3.0:
                         time.sleep(0.15)
                         os.write(master, b"/usage")
                         time.sleep(0.2)
                         os.write(master, b"\r")
                         sent = 1
                         t_sent = time.time()
-                elif "not signed in" in txt.lower() and "signing in" not in txt.lower() and (time.time() - t0) > 3.5:
-                    break
+                elif "not signed in" in txt.lower() and "signing in" not in txt.lower() and not has_account and not has_plan_banner:
+                    # agy は起動直後に一瞬だけ "not signed in" を描いてから自動ログインするため、5秒以上変わらなければ未ログインとみなす
+                    if t_not_signed is None:
+                        t_not_signed = time.time()
+                    elif (time.time() - t_not_signed) >= 5.0:
+                        break
             else:
                 has_gem = "GEMINI MODELS" in txt and "Five Hour Limit Remaining" in txt
                 # 下部の CLAUDE AND GPT MODELS（5時間枠・フッター）まで描き終わるのを待つ
@@ -2490,7 +2611,7 @@ def _probe_gemini_plan(now, cache, force=False):
         return plan
 
     try:
-        r = subprocess.run([agy, "models"], capture_output=True, text=True, timeout=12)
+        r = subprocess.run([agy, "models"], capture_output=True, text=True, timeout=18)
         txt = ((r.stdout or "") + "\n" + (r.stderr or "")).lower()
         detected = None
         if r.returncode == 0 and txt.strip():
@@ -2689,10 +2810,15 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
         u5 = win["usd"]
         t5 = win["tok"]
     else:
-        cache.pop("gemini_429_v1", None)
+        _mark_cache_deleted(cache, "gemini_429_v1")
 
     win_start = off_5h_start if off_5h_start is not None else win["win_start"]
     win_end = win["win_end"]
+
+    cached_pl_ent = cache.get("gemini_plan_probe_v1") or {}
+    cached_pl = cached_pl_ent.get("plan") if isinstance(cached_pl_ent, dict) else None
+    raw_cfg_plan = str(cfg.get("gemini_plan") or "auto").strip().lower().replace("-", "_").replace(" ", "_")
+    manual_plan_alias = GEMINI_PLAN_ALIASES.get(raw_cfg_plan)
 
     if official and official.get("plan_name"):
         pname = official["plan_name"]
@@ -2709,12 +2835,22 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             plan_key = "pro"
         plan_mode = "official"
         plan_label = pname
+        # 公式バナーから判明したプランをキャッシュにも保存し、次回バナー未取得時に直列 agy models を避ける
+        cache["gemini_plan_probe_v1"] = {"at": now, "plan": plan_key, "fallback": False}
         spec = GEMINI_PLANS[plan_key]
         cap_5h = float(cfg.get("gemini_5h_usd") or spec["5h"])
         cap_w = float(cfg.get("gemini_week_usd") or spec["week"])
         cap_m = float(cfg.get("gemini_month_usd") or spec["month"])
+    elif has_official and (manual_plan_alias in GEMINI_PLANS or cached_pl in GEMINI_PLANS):
+        # 公式 /usage の残量自体は取れているため、高負荷時に重い agy models を直列で追い打ちしない
+        plan_key = manual_plan_alias if manual_plan_alias in GEMINI_PLANS else cached_pl
+        plan_mode = "manual" if manual_plan_alias in GEMINI_PLANS else "official"
+        spec = GEMINI_PLANS[plan_key]
+        plan_label = spec["label"]
+        cap_5h = float(cfg.get("gemini_5h_usd") or spec["5h"])
+        cap_w = float(cfg.get("gemini_week_usd") or spec["week"])
+        cap_m = float(cfg.get("gemini_month_usd") or spec["month"])
     elif skip_probe:
-        cached_pl = (cache.get("gemini_plan_probe_v1") or {}).get("plan")
         plan_key = cached_pl if cached_pl in GEMINI_PLANS else "pro"
         plan_mode = "auto"
         spec = GEMINI_PLANS[plan_key]
@@ -3200,9 +3336,12 @@ def main():
 
     cache = load_cache()
     if force_refresh:
-        # プラン変更直後の強制更新時は、全AIのプラン判定・再試行待ちキャッシュをクリアして取り直す
-        for k in ("claude_oauth", "gemini_plan_probe_v1", "gemini_tx_snap", "claude_proj_snap"):
-            cache.pop(k, None)
+        # プラン変更直後の強制更新時は、一時キャッシュを明示削除して取り直す。
+        # gemini_plan_probe_v1 は失敗時に直前プラン(Ultra等)を保てるよう期限だけ切る。
+        for k in ("claude_oauth", "gemini_tx_snap", "claude_proj_snap"):
+            _mark_cache_deleted(cache, k)
+        if isinstance(cache.get("gemini_plan_probe_v1"), dict):
+            cache["gemini_plan_probe_v1"]["at"] = 0
         for k in ("claude_official_usage_v1", "codex_official_usage_v1", "gemini_official_usage_v1"):
             if isinstance(cache.get(k), dict):
                 cache[k].pop("retry_after", None)
@@ -3222,7 +3361,7 @@ def main():
         except Exception:
             pass
 
-    skip_claude_probe = ("claude" in skip_ids) or (claude_sub_off and not force_refresh)
+    skip_claude_probe = ("claude" in skip_ids) or claude_sub_off
     skip_codex_probe = "codex" in skip_ids
     skip_gemini_probe = "gemini" in skip_ids
 
@@ -3234,7 +3373,8 @@ def main():
     claude_off = (
         cached_cl_ent.get("data")
         if (
-            isinstance(cached_cl_ent.get("data"), dict)
+            not claude_sub_off
+            and isinstance(cached_cl_ent.get("data"), dict)
             and isinstance(cached_cl_ent.get("at"), (int, float))
             and (now - float(cached_cl_ent["at"])) < 3600
         )
@@ -3289,7 +3429,7 @@ def main():
         cache["gemini_official_usage_v1"] = gemini_cache_sub["gemini_official_usage_v1"]
 
     items = [
-        collect_claude(now, aos, cache, cfg, force_probe=force_refresh, official_override=claude_off, skip_probe=skip_claude_probe),
+        collect_claude(now, aos, cache, cfg, force_probe=force_refresh, official_override=claude_off, skip_probe=skip_claude_probe, sub_off=claude_sub_off),
         collect_codex(now, cache, cfg, force_plan=force_refresh, official_override=codex_off),
         collect_gemini(now, cfg, cache, force_plan=force_refresh, official_override=gemini_off, skip_probe=skip_gemini_probe),
         collect_opencode(now, aos, cfg, cache),
@@ -3297,7 +3437,7 @@ def main():
     save_cache_locked(cache)
 
     present = {
-        "claude": os.path.isdir(os.path.join(HOME, ".claude")),
+        "claude": os.path.isdir(os.path.join(HOME, ".claude")) and not claude_sub_off,
         "codex": os.path.isdir(os.path.join(HOME, ".codex")),
         "gemini": bool(glob.glob(os.path.join(HOME, ".gemini", "antigravity*", "brain")))
         or bool(glob.glob(os.path.join(HOME, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain")))

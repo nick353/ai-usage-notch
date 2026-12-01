@@ -411,6 +411,8 @@ end
 ---------------------------------------------------------------- 非同期データ更新
 local fetchTask = nil
 local fetchWatchdog = nil
+local pendingForce = false
+local pendingRefreshPlan = false
 local setMotionRunning
 local prefs -- 下で初期化（非表示AIを --skip で渡すために前方宣言）
 local function hiddenSkipArg()
@@ -431,7 +433,12 @@ local function clearFetchWatchdog()
 end
 
 local function refresh(force, refreshPlan)
-  if fetchTask then return end
+  if fetchTask then
+    -- 裏更新の実行中に手動更新・再表示・プラン変更が来たときは取りこぼさず直後に1回だけ流し直す
+    if force then pendingForce = true end
+    if refreshPlan then pendingRefreshPlan = true end
+    return
+  end
   local now = hs.timer.secondsSinceEpoch()
   if not force and (now - lastFetch) < 60 then return end
   loading = true
@@ -445,6 +452,14 @@ local function refresh(force, refreshPlan)
     if sk then
       table.insert(args, "--skip")
       table.insert(args, sk)
+    end
+  end
+  local function flushPending()
+    if pendingForce or pendingRefreshPlan then
+      local pf, prp = pendingForce, pendingRefreshPlan
+      pendingForce = false
+      pendingRefreshPlan = false
+      hs.timer.doAfter(0.1, function() refresh(pf, prp) end)
     end
   end
   local thisTask = nil
@@ -472,17 +487,19 @@ local function refresh(force, refreshPlan)
     if activeHoverId and mode == "docked" and width >= OPEN_W * 0.8 then
       showTipForId(activeHoverId)
     end
+    flushPending()
   end, args)
   fetchTask = thisTask
   if not fetchTask:start() then
     fetchTask = nil
     loading = false
     if setMotionRunning then setMotionRunning(false) end
+    flushPending()
     return
   end
-  -- 集計がハングして二度と更新されなくなる事故を防ぐため 25 秒で打ち切る
+  -- 集計がハングして二度と更新されなくなる事故を防ぐため 35 秒で打ち切る
   clearFetchWatchdog()
-  fetchWatchdog = hs.timer.doAfter(25, function()
+  fetchWatchdog = hs.timer.doAfter(35, function()
     fetchWatchdog = nil
     if fetchTask == thisTask then
       pcall(function() thisTask:terminate() end)
@@ -491,6 +508,7 @@ local function refresh(force, refreshPlan)
       if setMotionRunning then setMotionRunning(false) end
       lastFetch = hs.timer.secondsSinceEpoch()
       draw()
+      flushPending()
     end
   end)
 end
@@ -788,7 +806,9 @@ local function openMenu()
       table.insert(sub, { title = "-" })
       table.insert(sub, { title = L("この項目を消す", "Remove this item"), fn = function() removeCustom(it) end })
     end
-    local name = it.label .. ((it.present == false) and L("（この Mac に無い）", " (not found on this Mac)") or "")
+    local suffix = it.sub_off and L("（停止中）", " (off)")
+      or ((it.present == false) and L("（この Mac に無い）", " (not found on this Mac)") or "")
+    local name = it.label .. suffix
     table.insert(m, { title = name, checked = visible, menu = sub })
   end
   table.insert(m, { title = "-" })
