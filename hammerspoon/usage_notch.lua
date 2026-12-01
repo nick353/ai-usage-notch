@@ -393,7 +393,8 @@ local function showTipForId(id)
 end
 
 local closeTimer = nil
-local function wantOpen() return hovering or hs.timer.secondsSinceEpoch() < pinnedUntil end
+local menuOpen = false
+local function wantOpen() return hovering or menuOpen or hs.timer.secondsSinceEpoch() < pinnedUntil end
 local function settle()
   if closeTimer then closeTimer:stop(); closeTimer = nil end
   if mode ~= "docked" then return end
@@ -813,7 +814,11 @@ local function openMenu()
   -- 右端なら出っぱりの左に、左端なら右に開く（メニューの幅はおよそ 240 点）
   local pt = side == "left" and { x = nf.x + nf.w + 6, y = nf.y + 24 } or { x = nf.x - 246, y = nf.y + 24 }
   tip:hide()
-  menuBar:popupMenu(pt)
+  menuOpen = true
+  if closeTimer then closeTimer:stop(); closeTimer = nil end
+  pcall(function() menuBar:popupMenu(pt) end)
+  menuOpen = false
+  settle()
 end
 
 -- クリック: すべてのAIの時間軸を一斉に次へ切替（5時間 → 週間 → 月間 → その他）。shift+クリックでそのAIだけ個別切替。option+クリックで今すぐ最新値に更新。「•••」か ctrl+クリックで設定
@@ -954,15 +959,35 @@ setMotionRunning = function(on)
   end
 end
 
+-- 2画面連結の「境目の端」に置かれているかを判定（通過するだけで誤って開くのを防ぐ）
+local function isSharedEdge(f, s)
+  local screens = hs.screen.allScreens()
+  if #screens <= 1 then return false end
+  local edgeX = (s == "left") and f.x or (f.x + f.w)
+  for _, scr in ipairs(screens) do
+    local sf = scr:fullFrame()
+    if sf.x ~= f.x or sf.y ~= f.y or sf.w ~= f.w or sf.h ~= f.h then
+      local overlapY = math.min(f.y + f.h, sf.y + sf.h) - math.max(f.y, sf.y)
+      if overlapY > 0 then
+        if s == "left" and math.abs((sf.x + sf.w) - edgeX) <= 4 then return true end
+        if s == "right" and math.abs(sf.x - edgeX) <= 4 then return true end
+      end
+    end
+  end
+  return false
+end
+
 -- 普段のCPU消費を抑えるため 0.15秒間隔＋マウス静止時は早期リターン＋画面サイズをキャッシュ
 local lastMx, lastMy = nil, nil
+local edgeDwellSince = nil
 local edgeWatch = hs.timer.doEvery(0.15, function()
-  if mode ~= "docked" or press then return end
+  if mode ~= "docked" or press or menuOpen then return end
   local m = hs.mouse.absolutePosition()
-  if not hovering and m.x == lastMx and m.y == lastMy then return end
+  if not hovering and not edgeDwellSince and m.x == lastMx and m.y == lastMy then return end
   lastMx, lastMy = m.x, m.y
   local f = screenFrame()
   if hovering then
+    edgeDwellSince = nil
     -- 外かどうかは「開ききった形」＋内側に広いゆとりで見る。開く途中の細い形で見ると、
     -- ボタンへ指を動かす途中で外と見て閉じていた（2026-11-19 オーナー「押そうとしたら引っ込むのが早すぎる」）
     local nf = notch:frame()
@@ -982,13 +1007,28 @@ local edgeWatch = hs.timer.doEvery(0.15, function()
   end
   local T = H + 2 * FILLET
   local cy = centerY(f, T)
-  if math.abs(m.y - cy) > T / 2 then return end
-  local near = side == "left" and (m.x >= f.x and m.x <= f.x + 6) or (m.x <= f.x + f.w and m.x >= f.x + f.w - 6)
-  if near then
-    hovering = true
-    refresh(false)
-    settle()
+  if math.abs(m.y - cy) > T / 2 then
+    edgeDwellSince = nil
+    return
   end
+  local near = side == "left" and (m.x >= f.x and m.x <= f.x + 6) or (m.x <= f.x + f.w and m.x >= f.x + f.w - 6)
+  if not near then
+    edgeDwellSince = nil
+    return
+  end
+  -- 2画面の境目では 0.22 秒ほど留まったときだけ開く（隣の画面へ通過するだけの誤反応を防ぐ）
+  if isSharedEdge(f, side) then
+    local now = hs.timer.secondsSinceEpoch()
+    if not edgeDwellSince then
+      edgeDwellSince = now
+      return
+    end
+    if (now - edgeDwellSince) < 0.22 then return end
+  end
+  edgeDwellSince = nil
+  hovering = true
+  refresh(false)
+  settle()
 end)
 
 local screenWatch = hs.screen.watcher.new(function()

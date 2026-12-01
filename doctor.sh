@@ -4,7 +4,7 @@ set -u
 cd "$(dirname "$0")"
 HS=/Applications/Hammerspoon.app/Contents/Frameworks/hs/hs
 [ -x "$HS" ] || HS="$HOME/Applications/Hammerspoon.app/Contents/Frameworks/hs/hs"
-case "$(defaults read -g AppleLanguages 2>/dev/null | sed -n 2p)" in *ja*) JA=1 ;; *) JA= ;; esac
+case "$(defaults read -g AppleLanguages 2>/dev/null | tr -d ' \n()"' | cut -d, -f1)" in ja*) JA=1 ;; *) JA= ;; esac
 t() { if [ -n "$JA" ]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
 BAD=0
 ok() { printf '✓ %s\n' "$1"; }

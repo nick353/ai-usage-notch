@@ -255,6 +255,18 @@ class TestCollectFixes(unittest.TestCase):
         vw = next(v for v in res["views"] if v["key"] == "week")
         self.assertTrue("形式変更" in vw["tip2"] or "format may have changed" in vw["tip2"])
 
+    def test_save_cache_drops_old_gemini_tx_v2(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_cache = collect.CACHE_PATH
+            try:
+                collect.CACHE_PATH = os.path.join(td, "file-cache.json")
+                collect.save_cache({"gemini_tx_v2": {"huge": 1}, "gemini_tx_v3": {"abc": ["1:1", 10, 0.1, 1.0]}})
+                loaded = collect.load_cache()
+                self.assertNotIn("gemini_tx_v2", loaded)
+                self.assertIn("gemini_tx_v3", loaded)
+            finally:
+                collect.CACHE_PATH = orig_cache
+
 
 if __name__ == "__main__":
     unittest.main()

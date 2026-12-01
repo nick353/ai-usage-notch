@@ -7,6 +7,7 @@ Claude Code のログイン情報で Anthropic の使用量の窓口に聞く（
 
 from concurrent.futures import ThreadPoolExecutor
 import glob
+import hashlib
 import json
 import os
 import re
@@ -148,7 +149,7 @@ def load_cache():
 def save_cache(cache):
     try:
         # 旧バージョンの巨大キャッシュを掃除
-        for old_k in ("gemini_tx_v1", "codex", "aos_usage_v1"):
+        for old_k in ("gemini_tx_v1", "gemini_tx_v2", "codex", "aos_usage_v1"):
             cache.pop(old_k, None)
         prev_len = cache.pop("_prev_raw_len", None)
         body = json.dumps(cache, separators=(",", ":"))
@@ -2565,9 +2566,10 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
     else:
         off_5h_start = None
 
-    # 1. Antigravity の会話ログ（軽量サマリキャッシュ gemini_tx_v2：7日以内のみ保持・古いファイルは3数値に圧縮）
-    tx_cache = cache.setdefault("gemini_tx_v2", {})
+    # 1. Antigravity の会話ログ（超軽量配列キャッシュ gemini_tx_v3：短いキー＋配列圧縮でサイズを約1/5以下へ削減）
+    tx_cache = cache.setdefault("gemini_tx_v3", {})
     cache.pop("gemini_tx_v1", None)
+    cache.pop("gemini_tx_v2", None)
     snap = cache.get("gemini_tx_snap")
     use_snap = (
         has_official
@@ -2598,15 +2600,16 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
                 continue
             if st.st_mtime < cutoff_7d:
                 continue
-            active_keys.add(fp)
+            fk = hashlib.md5(fp.encode("utf-8", errors="ignore")).hexdigest()[:12]
+            active_keys.add(fk)
             is_recent_file = st.st_mtime >= cutoff_5h_scan
             sig = f"{int(st.st_mtime)}:{st.st_size}"
-            ent = tx_cache.get(fp)
-            # 5時間より古いファイルは圧縮サマリ [tot_tok, tot_usd, max_ts] だけ保持してキャッシュを1/20以下に抑える
-            if isinstance(ent, dict) and ent.get("sig") == sig and (not is_recent_file or "rows" in ent):
-                if not is_recent_file and "rows" in ent:
-                    ent = {"sig": sig, "tok": ent.get("tok", 0), "usd": ent.get("usd", 0.0), "max_ts": ent.get("max_ts", 0.0)}
-                    tx_cache[fp] = ent
+            ent = tx_cache.get(fk)
+            # 配列形式 [sig, tok, usd, max_ts]（直近6時間以内のみ5要素目に rows）で巨大化を防ぐ
+            if isinstance(ent, list) and len(ent) >= 4 and ent[0] == sig and (not is_recent_file or len(ent) >= 5):
+                if not is_recent_file and len(ent) >= 5:
+                    ent = ent[:4]
+                    tx_cache[fk] = ent
             else:
                 f_tok = 0
                 f_usd = 0.0
@@ -2640,18 +2643,18 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
                                 rows.append([round(ts, 1), round(usd, 5), tok])
                 except Exception:
                     pass
-                ent = {"sig": sig, "tok": f_tok, "usd": round(f_usd, 4), "max_ts": round(f_max_ts, 1)}
-                if is_recent_file and rows:
-                    ent["rows"] = rows
-                tx_cache[fp] = ent
+                ent = [sig, f_tok, round(f_usd, 4), round(f_max_ts, 1)]
+                if is_recent_file:
+                    ent.append(rows)
+                tx_cache[fk] = ent
 
-            t7 += int(ent.get("tok") or 0)
-            u7 += float(ent.get("usd") or 0.0)
-            mts = float(ent.get("max_ts") or 0.0)
+            t7 += int(ent[1] or 0)
+            u7 += float(ent[2] or 0.0)
+            mts = float(ent[3] or 0.0)
             if mts > latest_ev_ts:
                 latest_ev_ts = mts
-            if is_recent_file:
-                for ts_r, usd_r, tok_r in (ent.get("rows") or []):
+            if is_recent_file and len(ent) >= 5:
+                for ts_r, usd_r, tok_r in (ent[4] or []):
                     events_recent.append((ts_r, usd_r, tok_r))
 
         for k in list(tx_cache.keys()):

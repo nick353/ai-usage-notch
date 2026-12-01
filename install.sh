@@ -8,7 +8,7 @@ HS=/Applications/Hammerspoon.app/Contents/Frameworks/hs/hs
 
 chmod +x scripts/collect.py install.sh uninstall.sh doctor.sh
 
-case "$(defaults read -g AppleLanguages 2>/dev/null | sed -n 2p)" in *ja*) JA=1 ;; *) JA= ;; esac
+case "$(defaults read -g AppleLanguages 2>/dev/null | tr -d ' \n()"' | cut -d, -f1)" in ja*) JA=1 ;; *) JA= ;; esac
 msg() { if [ -n "$JA" ]; then echo "$1"; else echo "$2"; fi; }
 
 if [ ! -d /Applications/Hammerspoon.app ] && [ ! -d "$HOME/Applications/Hammerspoon.app" ]; then
@@ -24,7 +24,29 @@ mkdir -p "$HOME/.hammerspoon"
 INIT="$HOME/.hammerspoon/init.lua"
 touch "$INIT"
 TMP="$(mktemp)"
-awk '/^-- >>> ai-usage-notch >>>/{skip=1} !skip{print} /^-- <<< ai-usage-notch <<</{skip=0}' "$INIT" > "$TMP"
+# 開始と終了の目印が両方揃っている区間だけ安全に消す（終了目印欠損時に他設定を消さない）
+python3 - "$INIT" "$TMP" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, encoding="utf-8", errors="ignore") as f:
+    lines = f.readlines()
+s_mark = "-- >>> ai-usage-notch >>>"
+e_mark = "-- <<< ai-usage-notch <<<"
+out = []
+i = 0
+while i < len(lines):
+    if lines[i].strip() == s_mark:
+        j = i + 1
+        while j < len(lines) and lines[j].strip() != e_mark:
+            j += 1
+        if j < len(lines):
+            i = j + 1
+            continue
+    out.append(lines[i])
+    i += 1
+with open(dst, "w", encoding="utf-8") as f:
+    f.writelines(out)
+PY
 cat >> "$TMP" <<EOF
 -- >>> ai-usage-notch >>>
 -- AI Usage Notch（各AIのトークン消費サイドノッチ）。消すときは $BASE/uninstall.sh
