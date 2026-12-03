@@ -24,8 +24,16 @@ local function findPython()
 end
 local PYTHON_BIN = findPython()
 
+local function resolveConfigPath()
+  local xdg = HOME .. "/.config/ai-usage-notch/config.json"
+  local a = hs.fs.attributes(xdg)
+  if a and a.mode == "file" then return xdg end
+  return BASE .. "/config.json"
+end
+local CONFIG_PATH = resolveConfigPath()
+
 local function loadConfig()
-  local f = io.open(BASE .. "/config.json", "r")
+  local f = io.open(CONFIG_PATH, "r") or io.open(BASE .. "/config.json", "r")
   if not f then return {} end
   local body = f:read("*a"); f:close()
   local ok, c = pcall(hs.json.decode, body)
@@ -281,7 +289,7 @@ local function buttons(els, cx, top)
     table.insert(els, subLabel(v.sub, cx, cy + 28, subCol))
   end
   local gy = top + H - 14
-  table.insert(els, { id = "gear", type = "rectangle", frame = { x = cx - 22, y = gy - 10, w = 44, h = 20 }, action = "fill",
+  table.insert(els, { id = "gear", type = "rectangle", frame = { x = cx - 27, y = gy - 10, w = 54, h = 24 }, action = "fill",
     fillColor = { white = 1, alpha = 0.001 }, trackMouseEnterExit = true, trackMouseDown = true })
   local gearCol = SUB_DIM
   if loading and rawItems then
@@ -595,12 +603,59 @@ end
 ---------------------------------------------------------------- 表示するものを選ぶ（出す・出さない・時間の幅・並べ替え・自分の項目）
 -- 選んだ内容はこの Mac の Hammerspoon の設定（aiusage.prefs）に残る。自分の項目だけは config.json の "custom" に書く
 local PREF_KEY = "aiusage.prefs"
-local CONFIG_PATH = BASE .. "/config.json"
 local function blankPrefs() return { hidden = {}, shown = {}, hiddenViews = {}, order = {} } end
-prefs = hs.settings.get(PREF_KEY)
-if type(prefs) ~= "table" then prefs = blankPrefs() end
-for k, v in pairs(blankPrefs()) do if type(prefs[k]) ~= "table" then prefs[k] = v end end
-local function savePrefs() hs.settings.set(PREF_KEY, prefs) end
+-- plist 経由で空テーブル同士が同一参照になり hidden の書き込みが hiddenViews へ漏れる事故を防ぐため、
+-- 毎回すべてのサブテーブルを独立した新テーブルへ分離・型検証する。
+local function normalizePrefs(raw)
+  local out = blankPrefs()
+  if type(raw) ~= "table" then return out end
+  if type(raw.hidden) == "table" then
+    for k, v in pairs(raw.hidden) do
+      if type(k) == "string" and v == true then out.hidden[k] = true end
+    end
+  end
+  if type(raw.shown) == "table" then
+    for k, v in pairs(raw.shown) do
+      if type(k) == "string" and v == true and not out.hidden[k] then out.shown[k] = true end
+    end
+  end
+  if type(raw.hiddenViews) == "table" then
+    for k, v in pairs(raw.hiddenViews) do
+      if type(k) == "string" and type(v) == "table" then
+        local sub = {}
+        for vk, fv in pairs(v) do
+          if type(vk) == "string" and fv == true then sub[vk] = true end
+        end
+        if next(sub) ~= nil then out.hiddenViews[k] = sub end
+      end
+    end
+  end
+  if type(raw.order) == "table" then
+    local seen = {}
+    for _, v in ipairs(raw.order) do
+      if type(v) == "string" and not seen[v] then
+        seen[v] = true
+        table.insert(out.order, v)
+      end
+    end
+  end
+  return out
+end
+prefs = normalizePrefs(hs.settings.get(PREF_KEY))
+local function savePrefs()
+  prefs = normalizePrefs(prefs)
+  -- plist 直列化で空テーブル同士が共有オブジェクトになるのを防ぐため JSON 文字列で安全に永続化する
+  hs.settings.set(PREF_KEY, hs.json.encode(prefs))
+end
+do
+  local stored = hs.settings.get(PREF_KEY)
+  if type(stored) == "string" then
+    local ok, dec = pcall(hs.json.decode, stored)
+    prefs = normalizePrefs(ok and dec or nil)
+  else
+    prefs = normalizePrefs(stored)
+  end
+end
 
 local function orderIndex(id)
   for i, v in ipairs(prefs.order) do if v == id then return i end end
@@ -624,7 +679,7 @@ applyPrefs = function()
   for _, e in ipairs(sortedAll()) do
     local it = e.it
     if isVisible(it) then
-      local hv = prefs.hiddenViews[it.id] or {}
+      local hv = type(prefs.hiddenViews[it.id]) == "table" and prefs.hiddenViews[it.id] or {}
       local vs = {}
       for _, v in ipairs(it.views or {}) do
         if hv[v.key] ~= true then table.insert(vs, v) end
@@ -646,13 +701,15 @@ applyPrefs = function()
 end
 
 local function readConfigFile()
-  local f = io.open(CONFIG_PATH, "r") or io.open(BASE .. "/config.example.json", "r")
+  CONFIG_PATH = resolveConfigPath()
+  local f = io.open(CONFIG_PATH, "r") or io.open(BASE .. "/config.json", "r") or io.open(BASE .. "/config.example.json", "r")
   if not f then return {} end
   local body = f:read("*a"); f:close()
   local ok, c = pcall(hs.json.decode, body)
   return (ok and type(c) == "table") and c or {}
 end
 local function writeConfigFile(c)
+  CONFIG_PATH = resolveConfigPath()
   if type(c.hide) == "table" and next(c.hide) == nil then c.hide = nil end
   hs.json.write(c, CONFIG_PATH, true, true)
 end
@@ -691,129 +748,134 @@ end
 
 local menuBar = nil
 local function openMenu()
-  if not rawItems then refresh(true); return end
-  local all = sortedAll()
-  local ids = {}
-  for _, e in ipairs(all) do ids[#ids + 1] = e.it.id end
+  local m = {}
   local function changed() savePrefs(); applyPrefs(); draw() end
-  local function move(id, d)
-    local i = nil
-    for k, v in ipairs(ids) do if v == id then i = k end end
-    if not i or not ids[i + d] then return end
-    ids[i], ids[i + d] = ids[i + d], ids[i]
-    prefs.order = ids
-    changed()
-  end
-  local m = { { title = L("表示するもの", "Show"), disabled = true } }
-  for idx, e in ipairs(all) do
-    local it = e.it
-    local visible = isVisible(it)
-    local sub = {
-      { title = L("表示する", "Show"), checked = visible, fn = function()
-        if visible then
-          prefs.hidden[it.id] = true; prefs.shown[it.id] = nil
-          changed()
-        else
-          prefs.hidden[it.id] = nil
-          if it.present == false then prefs.shown[it.id] = true end
-          changed()
-          -- 非表示中にスキップしていた公式残量をすぐ取り直す
-          refresh(true)
+  if not rawItems then
+    refresh(true)
+    table.insert(m, { title = L("読み込み中…", "Loading…"), disabled = true })
+  else
+    local all = sortedAll()
+    local ids = {}
+    for _, e in ipairs(all) do ids[#ids + 1] = e.it.id end
+    local function move(id, d)
+      local i = nil
+      for k, v in ipairs(ids) do if v == id then i = k end end
+      if not i or not ids[i + d] then return end
+      ids[i], ids[i + d] = ids[i + d], ids[i]
+      prefs.order = ids
+      changed()
+    end
+    table.insert(m, { title = L("表示するもの", "Show"), disabled = true })
+    for idx, e in ipairs(all) do
+      local it = e.it
+      local visible = isVisible(it)
+      local sub = {
+        { title = L("表示する", "Show"), checked = visible, fn = function()
+          if visible then
+            prefs.hidden[it.id] = true; prefs.shown[it.id] = nil
+            changed()
+          else
+            prefs.hidden[it.id] = nil
+            if it.present == false then prefs.shown[it.id] = true end
+            changed()
+            -- 非表示中にスキップしていた公式残量をすぐ取り直す
+            refresh(true)
+          end
+        end },
+      }
+      if type(it.views) == "table" and #it.views > 1 then
+        table.insert(sub, { title = "-" })
+        table.insert(sub, { title = L("出す時間の幅（押すと切り替わる順）", "Views (cycled by clicking)"), disabled = true })
+        local hv = type(prefs.hiddenViews[it.id]) == "table" and prefs.hiddenViews[it.id] or {}
+        for _, v in ipairs(it.views) do
+          local on = hv[v.key] ~= true
+          table.insert(sub, { title = "   " .. ((v.sub and v.sub ~= "") and v.sub or v.key), checked = on, fn = function()
+            if type(prefs.hiddenViews[it.id]) ~= "table" then prefs.hiddenViews[it.id] = {} end
+            prefs.hiddenViews[it.id][v.key] = on and true or nil
+            viewOverride[it.id] = nil
+            changed()
+          end })
         end
-      end },
-    }
-    if type(it.views) == "table" and #it.views > 1 then
-      table.insert(sub, { title = "-" })
-      table.insert(sub, { title = L("出す時間の幅（押すと切り替わる順）", "Views (cycled by clicking)"), disabled = true })
-      local hv = prefs.hiddenViews[it.id] or {}
-      for _, v in ipairs(it.views) do
-        local on = hv[v.key] ~= true
-        table.insert(sub, { title = "   " .. ((v.sub and v.sub ~= "") and v.sub or v.key), checked = on, fn = function()
-          prefs.hiddenViews[it.id] = prefs.hiddenViews[it.id] or {}
-          prefs.hiddenViews[it.id][v.key] = on and true or nil
-          viewOverride[it.id] = nil
-          changed()
-        end })
       end
-    end
-    if it.id == "claude" or it.id == "codex" then
-      table.insert(sub, { title = "-" })
-      local pl = tostring(it.plan_label or L("自動判定", "Auto"))
-      table.insert(sub, { title = L("プラン: " .. pl .. "（自動追従）", "Plan: " .. pl .. " (auto)"), disabled = true })
-      table.insert(sub, { title = L("プラン変更を今すぐ再確認", "Re-check plan now"), fn = function() refresh(true, true) end })
-    end
-    if it.id == "opencode" then
-      local curCfg = readConfigFile()
-      local curOc = tostring(curCfg.opencode_plan or "go"):lower()
-      local function setOcPlan(val)
-        local c = readConfigFile()
-        c.opencode_plan = val
-        c.opencode_5h_usd = nil
-        c.opencode_week_usd = nil
-        c.opencode_month_usd = nil
-        writeConfigFile(c)
-        refresh(true, true)
+      if it.id == "claude" or it.id == "codex" then
+        table.insert(sub, { title = "-" })
+        local pl = tostring(it.plan_label or L("自動判定", "Auto"))
+        table.insert(sub, { title = L("プラン: " .. pl .. "（自動追従）", "Plan: " .. pl .. " (auto)"), disabled = true })
+        table.insert(sub, { title = L("プラン変更を今すぐ再確認", "Re-check plan now"), fn = function() refresh(true, true) end })
+      end
+      if it.id == "opencode" then
+        local curCfg = readConfigFile()
+        local curOc = tostring(curCfg.opencode_plan or "go"):lower()
+        local function setOcPlan(val)
+          local c = readConfigFile()
+          c.opencode_plan = val
+          c.opencode_5h_usd = nil
+          c.opencode_week_usd = nil
+          c.opencode_month_usd = nil
+          writeConfigFile(c)
+          refresh(true, true)
+        end
+        table.insert(sub, { title = "-" })
+        table.insert(sub, { title = L("プラン（上限の基準）", "Plan (cap baseline)"), disabled = true })
+        local ocOpts = {
+          { key = "go",    title = "   Go ($7 / $17.5 / $35)" },
+          { key = "go_2x", title = "   Go 2x ($14 / $35 / $70)" },
+          { key = "pro",   title = "   Pro ($25 / $75 / $150)" },
+        }
+        for _, opt in ipairs(ocOpts) do
+          table.insert(sub, {
+            title = opt.title,
+            checked = (curOc == opt.key) or (opt.key == "go" and curOc == ""),
+            fn = function() setOcPlan(opt.key) end,
+          })
+        end
+      end
+      if it.id == "gemini" then
+        local curCfg = readConfigFile()
+        local curPlan = tostring(curCfg.gemini_plan or "auto"):lower()
+        local detectedLabel = tostring(it.plan_label or "Pro")
+        local function setPlan(val)
+          local c = readConfigFile()
+          c.gemini_plan = val
+          c.gemini_5h_usd = nil
+          c.gemini_week_usd = nil
+          c.gemini_month_usd = nil
+          writeConfigFile(c)
+          refresh(true, true)
+        end
+        table.insert(sub, { title = "-" })
+        table.insert(sub, { title = L("プラン（目安の基準）", "Plan (cap baseline)"), disabled = true })
+        local planOpts = {
+          { key = "auto",  title = L("   自動判定（いま: " .. detectedLabel .. "）", "   Auto (now: " .. detectedLabel .. ")") },
+          { key = "free",  title = "   Google AI Free" },
+          { key = "plus",  title = "   Google AI Plus" },
+          { key = "pro",   title = "   Google AI Pro" },
+          { key = "ultra", title = "   Google AI Ultra" },
+        }
+        for _, opt in ipairs(planOpts) do
+          table.insert(sub, {
+            title = opt.title,
+            checked = (curPlan == opt.key) or (opt.key == "auto" and curPlan == ""),
+            fn = function() setPlan(opt.key) end,
+          })
+        end
       end
       table.insert(sub, { title = "-" })
-      table.insert(sub, { title = L("プラン（上限の基準）", "Plan (cap baseline)"), disabled = true })
-      local ocOpts = {
-        { key = "go",    title = "   Go ($7 / $17.5 / $35)" },
-        { key = "go_2x", title = "   Go 2x ($14 / $35 / $70)" },
-        { key = "pro",   title = "   Pro ($25 / $75 / $150)" },
-      }
-      for _, opt in ipairs(ocOpts) do
-        table.insert(sub, {
-          title = opt.title,
-          checked = (curOc == opt.key) or (opt.key == "go" and curOc == ""),
-          fn = function() setOcPlan(opt.key) end,
-        })
+      table.insert(sub, { title = L("上へ", "Move up"), disabled = idx == 1, fn = function() move(it.id, -1) end })
+      table.insert(sub, { title = L("下へ", "Move down"), disabled = idx == #all, fn = function() move(it.id, 1) end })
+      if it.custom then
+        table.insert(sub, { title = "-" })
+        table.insert(sub, { title = L("この項目を消す", "Remove this item"), fn = function() removeCustom(it) end })
       end
+      local suffix = (it.present == false) and L("（この Mac に無い）", " (not found on this Mac)") or ""
+      local name = it.label .. suffix
+      table.insert(m, { title = name, checked = visible, menu = sub })
     end
-    if it.id == "gemini" then
-      local curCfg = readConfigFile()
-      local curPlan = tostring(curCfg.gemini_plan or "auto"):lower()
-      local detectedLabel = tostring(it.plan_label or "Pro")
-      local function setPlan(val)
-        local c = readConfigFile()
-        c.gemini_plan = val
-        c.gemini_5h_usd = nil
-        c.gemini_week_usd = nil
-        c.gemini_month_usd = nil
-        writeConfigFile(c)
-        refresh(true, true)
-      end
-      table.insert(sub, { title = "-" })
-      table.insert(sub, { title = L("プラン（目安の基準）", "Plan (cap baseline)"), disabled = true })
-      local planOpts = {
-        { key = "auto",  title = L("   自動判定（いま: " .. detectedLabel .. "）", "   Auto (now: " .. detectedLabel .. ")") },
-        { key = "free",  title = "   Google AI Free" },
-        { key = "plus",  title = "   Google AI Plus" },
-        { key = "pro",   title = "   Google AI Pro" },
-        { key = "ultra", title = "   Google AI Ultra" },
-      }
-      for _, opt in ipairs(planOpts) do
-        table.insert(sub, {
-          title = opt.title,
-          checked = (curPlan == opt.key) or (opt.key == "auto" and curPlan == ""),
-          fn = function() setPlan(opt.key) end,
-        })
-      end
-    end
-    table.insert(sub, { title = "-" })
-    table.insert(sub, { title = L("上へ", "Move up"), disabled = idx == 1, fn = function() move(it.id, -1) end })
-    table.insert(sub, { title = L("下へ", "Move down"), disabled = idx == #all, fn = function() move(it.id, 1) end })
-    if it.custom then
-      table.insert(sub, { title = "-" })
-      table.insert(sub, { title = L("この項目を消す", "Remove this item"), fn = function() removeCustom(it) end })
-    end
-    local suffix = it.sub_ended and L("（契約なし）", " (inactive)")
-      or ((it.present == false) and L("（この Mac に無い）", " (not found on this Mac)") or "")
-    local name = it.label .. suffix
-    table.insert(m, { title = name, checked = visible, menu = sub })
   end
   table.insert(m, { title = "-" })
   table.insert(m, { title = L("自分の項目を足す…", "Add your own item…"), fn = function() hs.timer.doAfter(0.1, addCustom) end })
   table.insert(m, { title = L("設定ファイルを開く", "Open config.json"), fn = function()
+    CONFIG_PATH = resolveConfigPath()
     if not io.open(CONFIG_PATH, "r") then writeConfigFile(readConfigFile()) end
     hs.task.new("/usr/bin/open", nil, { "-t", CONFIG_PATH }):start()
   end })
@@ -831,12 +893,19 @@ local function openMenu()
   menuBar = menuBar or hs.menubar.new(false)
   menuBar:setMenu(m)
   local nf = notch:frame()
-  -- 右端なら出っぱりの左に、左端なら右に開く（メニューの幅はおよそ 240 点）
-  local pt = side == "left" and { x = nf.x + nf.w + 6, y = nf.y + 24 } or { x = nf.x - 246, y = nf.y + 24 }
+  local sf = screenFrame()
+  -- 右端なら出っぱりの左に、左端なら右に開く（画面端からはみ出ないようクランプ）
+  local px = side == "left" and (nf.x + nf.w + 6) or (nf.x - 246)
+  px = clamp(px, sf.x + 8, sf.x + sf.w - 250)
+  local py = clamp(nf.y + 24, sf.y + 32, sf.y + sf.h - 40)
+  local pt = { x = px, y = py }
   tip:hide()
   menuOpen = true
   if closeTimer then closeTimer:stop(); closeTimer = nil end
-  pcall(function() menuBar:popupMenu(pt) end)
+  local ok, err = pcall(function() menuBar:popupMenu(pt) end)
+  if not ok then
+    hs.printf("AIUsageNotch openMenu error: %s", tostring(err))
+  end
   menuOpen = false
   settle()
 end
@@ -908,10 +977,21 @@ local function onPress(id)
     local moved = math.abs(m2.x - p.x0) + math.abs(m2.y - p.y0)
     if not held then
       p.timer:stop(); press = nil
-      if p.dragging then snap() elseif hs.timer.secondsSinceEpoch() - p.t0 < 0.5 then click(p.id) end
+      if p.dragging then
+        snap()
+      elseif p.id == "gear" or (hs.timer.secondsSinceEpoch() - p.t0 < 0.5) then
+        click(p.id)
+      end
       return
     end
-    if not p.dragging and (moved >= 5 or hs.timer.secondsSinceEpoch() - p.t0 >= 0.25) then beginDrag() end
+    if not p.dragging then
+      if p.id == "gear" then
+        -- ••• はクリック優先（わずかな手のブレや少し長めの押しでドラッグに吸われない）
+        if moved >= 14 then beginDrag() end
+      elseif moved >= 5 or hs.timer.secondsSinceEpoch() - p.t0 >= 0.25 then
+        beginDrag()
+      end
+    end
     if p.dragging then
       local nx, ny = m2.x - p.offX, m2.y - p.offY
       float.vx = float.vx * 0.5 + (nx - float.x) * 0.5

@@ -10,6 +10,8 @@ struct UsageViewData: Decodable {
     let sub: String?
     let mode: String?
     let percent: Int?
+    let used_percent: Double?
+    let remaining_percent: Double?
     let center: String?
     let status: String?
     let tip1: String?
@@ -229,6 +231,7 @@ final class UsageNotchView: NSView {
     var onRightClick: (() -> Void)?
 
     private var mouseDownPoint: NSPoint?
+    private var mouseDownOnGear = false
     private var dragging = false
 
     override var isFlipped: Bool { true }
@@ -369,7 +372,7 @@ final class UsageNotchView: NSView {
     }
 
     private func drawItem(idx: Int, item: UsageItemData, cx: CGFloat, cy: CGFloat, alpha: CGFloat) {
-        let view = activeViewProvider?(item) ?? UsageViewData(key: "none", slot: nil, sub: "", mode: "percent", percent: nil, center: "--", status: "none", tip1: item.label, tip2: "", stale: false)
+        let view = activeViewProvider?(item) ?? UsageViewData(key: "none", slot: nil, sub: "", mode: "percent", percent: nil, used_percent: nil, remaining_percent: nil, center: "--", status: "none", tip1: item.label, tip2: "", stale: false)
         let ringColor = Palette.forStatus(view.status).withAlphaComponent(alpha)
 
         if hoveredIndex == idx {
@@ -498,13 +501,16 @@ final class UsageNotchView: NSView {
             return
         }
         mouseDownPoint = NSEvent.mouseLocation
+        let local = convert(event.locationInWindow, from: nil)
+        mouseDownOnGear = isGear(at: local)
         dragging = false
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let start = mouseDownPoint else { return }
         let cur = NSEvent.mouseLocation
-        if !dragging && hypot(cur.x - start.x, cur.y - start.y) > 6 {
+        let threshold: CGFloat = mouseDownOnGear ? 14 : 6
+        if !dragging && hypot(cur.x - start.x, cur.y - start.y) > threshold {
             dragging = true
         }
         if dragging {
@@ -513,8 +519,10 @@ final class UsageNotchView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        let wasGear = mouseDownOnGear
         defer {
             mouseDownPoint = nil
+            mouseDownOnGear = false
             dragging = false
         }
         if dragging {
@@ -522,7 +530,7 @@ final class UsageNotchView: NSView {
             return
         }
         let local = convert(event.locationInWindow, from: nil)
-        if isGear(at: local) {
+        if wasGear || isGear(at: local) {
             onGearClick?()
         } else if let idx = itemIndex(at: local) {
             onItemClick?(idx, event.modifierFlags)
@@ -548,6 +556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentW: CGFloat = UsageNotchView.restW
     private var closeDeadline: Date?
     private var isCollecting = false
+    private var isMenuOpen = false
     private var animTimer: Timer?
     private var pollTimer: Timer?
     private var mouseTimer: Timer?
@@ -674,6 +683,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     sub: L("読込中", "loading"),
                     mode: "percent",
                     percent: nil,
+                    used_percent: nil,
+                    remaining_percent: nil,
                     center: "--",
                     status: "none",
                     tip1: "\(label)  " + L("読み込み中...", "loading..."),
@@ -892,6 +903,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func tickMouse() {
+        if isMenuOpen { return }
         let m = NSEvent.mouseLocation
         let pf = panel.frame
         let scr = activeScreen()
@@ -1014,7 +1026,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func activeView(for item: UsageItemData) -> UsageViewData {
         if item.views.isEmpty {
-            return UsageViewData(key: "none", slot: nil, sub: "", mode: "percent", percent: nil, center: "--", status: "none", tip1: item.label, tip2: "", stale: false)
+            return UsageViewData(key: "none", slot: nil, sub: "", mode: "percent", percent: nil, used_percent: nil, remaining_percent: nil, center: "--", status: "none", tip1: item.label, tip2: "", stale: false)
         }
         if let ov = viewOverrides[item.id], ov >= 0, ov < item.views.count {
             return item.views[ov]
@@ -1180,6 +1192,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showContextMenu() {
         tooltip.orderOut(nil)
+        closeDeadline = nil
+        isMenuOpen = true
+        defer {
+            isMenuOpen = false
+        }
         let menu = buildMenu()
         let pt: NSPoint
         if notchView.side == "top" {
@@ -1333,6 +1350,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     sub: "",
                     mode: "percent",
                     percent: nil,
+                    used_percent: nil,
+                    remaining_percent: nil,
                     center: "--",
                     status: "none",
                     tip1: L("表示するAIがありません", "No AI providers enabled"),
@@ -1379,6 +1398,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 sub: L("要確認", "setup"),
                 mode: "percent",
                 percent: nil,
+                used_percent: nil,
+                remaining_percent: nil,
                 center: "!",
                 status: "warn",
                 tip1: tip1,

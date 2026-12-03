@@ -377,18 +377,33 @@ class TestCollectFixes(unittest.TestCase):
         self.assertEqual(vw["percent"], 99)
         self.assertEqual(vw["center"], "99%")
 
-    def test_claude_expired_billing_mode_hides_stale_week_json(self):
-        # 契約期間が本当に終了して公式CLIが api_or_signed_out を返したときだけ「契約なし」にする
+    def test_claude_never_auto_removed_even_with_stale_api_billing_cache(self):
+        # 契約中に過去の api_or_signed_out キャッシュが残っていても、claude-week.json を無視せず表示し sub_ended=False を維持する
         now = 1796117000.0
+        ext_dir = os.environ["AIUSAGE_EXTERNAL_DIR"]
+        os.makedirs(ext_dir, exist_ok=True)
+        with open(os.path.join(ext_dir, "claude-week.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "used": 0.19,
+                "resetsAt": datetime.fromtimestamp(now + 86400 * 3, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+                "at": datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+            }, f)
         aos = {"claude_5h_tok": 0, "claude_5h_usd": 0.0, "claude_24h_tok": 0, "claude_24h_usd": 0.0}
         cache = {"claude_official_usage_v1": {"billing_mode": "api_or_signed_out", "retry_after": now + 1800}}
         res = collect.collect_claude(now, aos, cache, cfg={"claude_oauth": False}, official_override=None, skip_probe=True, sub_off=True)
-        self.assertTrue(res.get("sub_ended"))
-        for v in res["views"]:
-            self.assertIsNone(v["percent"])
-            self.assertEqual(v["status"], "none")
-            self.assertEqual(v["center"], "—")
-            self.assertIn(v["sub"], ("契約なし", "Inactive"))
+        self.assertFalse(bool(res.get("sub_ended")))
+        vw = next(v for v in res["views"] if v["key"] == "week")
+        self.assertEqual(vw["percent"], 81)
+        self.assertEqual(vw["used_percent"], 19.0)
+        self.assertEqual(vw["remaining_percent"], 81.0)
+        self.assertIn("19%", vw["tip2"])
+        # billing_mode が自動で掃除されること
+        self.assertNotIn("billing_mode", cache.get("claude_official_usage_v1", {}))
+
+        # claude-week.json が無い場合でも自動で sub_ended=True（除外）にしないこと
+        os.remove(os.path.join(ext_dir, "claude-week.json"))
+        res2 = collect.collect_claude(now, aos, cache, cfg={"claude_oauth": False}, official_override=None, skip_probe=True, sub_off=True)
+        self.assertFalse(bool(res2.get("sub_ended")))
 
     def test_gemini_official_without_banner_uses_cached_plan_without_reprobe(self):
         now = 1796117000.0
@@ -533,6 +548,114 @@ class TestCollectFixes(unittest.TestCase):
                 self.assertEqual(collect.format_statusline(loaded), "Claude 88%")
             finally:
                 collect.CACHE_PATH = orig_cache
+
+    def test_used_and_remaining_percent_consistency_across_providers(self):
+        now = 1796117000.0
+        aos = {"claude_5h_tok": 1000, "claude_5h_usd": 0.0, "claude_24h_tok": 2000, "claude_24h_usd": 0.0, "go_5h": 1.4, "go_7d": 3.5, "go_30d": 14.0}
+        # Claude
+        cl = collect.collect_claude(
+            now, aos, {}, cfg={"claude_oauth": False},
+            official_override={"at": now, "plan_name": "Claude Ultra", "five_used": 12.5, "five_resets": now + 3600, "week_used": 19.0, "week_resets": now + 86400 * 3, "extra_weeks": [{"name": "Fable", "used": 1.0, "resets": now + 86400 * 3}]},
+            skip_probe=True,
+        )
+        # Codex
+        cx = collect.collect_codex(
+            now, {}, cfg={},
+            official_override={"at": now, "rl": {"primary": {"used_percent": 2.0, "window_minutes": 10080, "resets_at": now + 86400 * 5}, "secondary": None, "credits": {"has_credits": True, "unlimited": False, "balance": "9000"}, "plan_type": "prolite"}},
+        )
+        # Gemini
+        gm = collect.collect_gemini(
+            now, {}, cache={"gemini_tx_snap": {"at": now, "off_5h_start": int(now - 3600), "t5": 0, "t7": 0, "u5": 0.0, "u7": 0.0, "latest_ev_ts": 0.0}},
+            official_override={"at": now, "plan_name": "Google AI Ultra", "gemini_5h_rem": 89.3, "gemini_5h_resets_at": now + 3600 * 4, "gemini_week_rem": 25.47, "gemini_week_resets_at": now + 86400 * 4, "cg_week_rem": 97.16, "cg_week_resets_at": now + 86400 * 6, "cg_5h_rem": 97.44, "cg_5h_resets_at": now + 3600 * 3, "extra_groups": [{"name": "Claude・GPT", "week_rem": 97.16, "week_resets_at": now + 86400 * 6, "five_rem": 97.44, "five_resets_at": now + 3600 * 3}]},
+        )
+        # OpenCode
+        oc = collect.collect_opencode(now, aos, {"opencode_plan": "go"}, cache={})
+        # Cursor
+        cur = collect.collect_cursor(now, {}, cfg={}, api_override={"at": now, "plan": "pro", "raw": {"gpt-4": {"numRequests": 100, "maxRequestUsage": 500}, "startOfMonth": "2026-11-15T00:00:00Z"}})
+        # Copilot
+        cop = collect.collect_copilot(now, {}, cfg={}, api_override={"at": now, "raw": {"copilot_plan": "pro", "quota_snapshots": {"premium_interactions": {"percent_remaining": 62.4, "remaining": 187, "entitlement": 300}}}})
+
+        for item in (cl, cx, gm, oc, cur, cop):
+            for v in item["views"]:
+                if v["percent"] is not None:
+                    self.assertIsNotNone(v.get("used_percent"), msg=f"{item['id']}:{v['key']} missing used_percent")
+                    self.assertIsNotNone(v.get("remaining_percent"), msg=f"{item['id']}:{v['key']} missing remaining_percent")
+                    self.assertAlmostEqual(v["used_percent"] + v["remaining_percent"], 100.0, places=1)
+                    self.assertEqual(v["percent"], int(round(v["remaining_percent"])))
+
+        # OpenCode 消費%: 5h = 1.4/7 = 20%, week = 3.5/17.5 = 20%, month = 14/35 = 40%
+        oc_5h = next(v for v in oc["views"] if v["key"] == "5h")
+        oc_m = next(v for v in oc["views"] if v["key"] == "month")
+        self.assertEqual(oc_5h["used_percent"], 20.0)
+        self.assertEqual(oc_5h["percent"], 80)
+        self.assertEqual(oc_m["used_percent"], 40.0)
+        self.assertEqual(oc_m["percent"], 60)
+
+    def test_codex_timestamp_delta_5h_vs_24h_accuracy(self):
+        now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc).timestamp()
+        dt_now = datetime.fromtimestamp(now, tz=collect.JST)
+        day_dir = os.path.join(collect.HOME, ".codex", "sessions", dt_now.strftime("%Y"), dt_now.strftime("%m"), dt_now.strftime("%d"))
+        os.makedirs(day_dir, exist_ok=True)
+        fp = os.path.join(day_dir, "rollout-test.jsonl")
+        t_10h_ago = datetime.fromtimestamp(now - 10 * 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        t_1h_ago = datetime.fromtimestamp(now - 1 * 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"timestamp": t_10h_ago, "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 50000}}}}) + "\n")
+            f.write(json.dumps({"timestamp": t_1h_ago, "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 62000}}}}) + "\n")
+        os.utime(fp, (now - 3600, now - 3600))
+        res = collect.collect_codex(
+            now, {}, cfg={},
+            official_override={"at": now, "rl": {"primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": now + 86400}, "secondary": None, "credits": {}, "plan_type": "prolite"}},
+        )
+        v5 = next(v for v in res["views"] if v["key"] == "5h")
+        vw = next(v for v in res["views"] if v["key"] == "week")
+        # 10時間前の 50K は 5h に入らず、1時間前の増分 12K だけが 5h に入り、24h は 62K になること
+        self.assertIn("12K", v5["tip2"])
+        self.assertIn("62K", vw["tip2"])
+
+    def test_opencode_db_filters_non_opencode_providers(self):
+        import sqlite3
+        now = 1796117000.0
+        db_dir = os.path.join(collect.HOME, ".local", "share", "opencode")
+        os.makedirs(db_dir, exist_ok=True)
+        dbp = os.path.join(db_dir, "opencode.db")
+        con = sqlite3.connect(dbp)
+        con.execute("CREATE TABLE message (time_created INTEGER, data TEXT)")
+        tc_ms = int((now - 3600) * 1000)
+        con.execute("INSERT INTO message VALUES (?, ?)", (tc_ms, json.dumps({"providerID": "opencode-go", "cost": 2.5})))
+        con.execute("INSERT INTO message VALUES (?, ?)", (tc_ms, json.dumps({"providerID": "anthropic", "cost": 99.0})))
+        con.commit()
+        con.close()
+        u5, u7, u30 = collect.collect_opencode_db(now, cache={})
+        self.assertAlmostEqual(u5, 2.5, places=4)
+        self.assertAlmostEqual(u7, 2.5, places=4)
+        self.assertAlmostEqual(u30, 2.5, places=4)
+
+    def test_aos_usage_excludes_non_claude_models_with_estimated_usd(self):
+        with tempfile.TemporaryDirectory() as td:
+            now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc).timestamp()
+            cur_path = os.path.join(td, "claude-usage.jsonl")
+            with open(cur_path, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"at": "2026-12-01T08:30:00Z", "model": "claude-opus-5-5", "tokens": {"input": 1000, "output": 500}, "estimated_usd": 1.25}) + "\n")
+                f.write(json.dumps({"at": "2026-12-01T08:35:00Z", "model": "gemini-4-neon", "tokens": {"input": 999999, "output": 999999}, "estimated_usd": 50.0}) + "\n")
+                f.write(json.dumps({"at": "2026-12-01T08:40:00Z", "model": "deepseek-v4", "tokens": {"input": 888888, "output": 0}, "estimated_usd": 20.0}) + "\n")
+            res = collect.collect_aos_usage(now, cache={}, usage_path=cur_path)
+            self.assertEqual(res["claude_5h_tok"], 1500)
+            self.assertAlmostEqual(res["claude_5h_usd"], 1.25, places=4)
+
+    def test_claude_projects_keeps_max_tokens_for_duplicate_request_id(self):
+        now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc).timestamp()
+        pdir = os.path.join(collect.HOME, ".claude", "projects", "projA")
+        os.makedirs(pdir, exist_ok=True)
+        fp = os.path.join(pdir, "s1.jsonl")
+        ts = datetime.fromtimestamp(now - 600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"timestamp": ts, "requestId": "req_1", "message": {"usage": {"input_tokens": 100, "output_tokens": 1}}}) + "\n")
+            f.write(json.dumps({"timestamp": ts, "requestId": "req_1", "message": {"usage": {"input_tokens": 100, "output_tokens": 500}}}) + "\n")
+        os.utime(fp, (now - 600, now - 600))
+        t5, t24 = collect.collect_claude_projects(now, {}, force=True)
+        self.assertEqual(t5, 600)
+        self.assertEqual(t24, 600)
 
 
 if __name__ == "__main__":

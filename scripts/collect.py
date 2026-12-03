@@ -57,6 +57,7 @@ if __name__ == "__main__" and "--statusline" in sys.argv and "--fresh" not in sy
 
 from concurrent.futures import ThreadPoolExecutor
 import base64
+import calendar
 import glob
 import hashlib
 import re
@@ -224,7 +225,7 @@ def _mark_cache_deleted(cache, key):
 def save_cache(cache):
     try:
         # 旧バージョンの巨大キャッシュを掃除
-        for old_k in ("gemini_tx_v1", "gemini_tx_v2", "codex", "aos_usage_v1", "aos_usage_v2"):
+        for old_k in ("gemini_tx_v1", "gemini_tx_v2", "codex", "codex_v2", "codex_v3", "aos_usage_v1", "aos_usage_v2", "aos_usage_v3", "opencode_db_v1"):
             cache.pop(old_k, None)
         prev_len = cache.pop("_prev_raw_len", None)
         cache.pop("_deleted_keys", None)
@@ -360,6 +361,38 @@ def rem_status(rem_pct):
     return "ok"
 
 
+def _pct_pair(*, used=None, remaining=None):
+    """消費%・残り%を 0.0〜100.0（小数1桁）と表示用整数残り%へ一貫計算する。
+    常に used_percent + remaining_percent == 100.0 を満たす。"""
+    if used is not None:
+        u = round(max(0.0, min(100.0, float(used))), 1)
+        r = round(max(0.0, min(100.0, 100.0 - u)), 1)
+    elif remaining is not None:
+        r = round(max(0.0, min(100.0, float(remaining))), 1)
+        u = round(max(0.0, min(100.0, 100.0 - r)), 1)
+    else:
+        return None, None, None
+    return int(round(r)), u, r
+
+
+def _fmt_pct(v):
+    """パーセント表示を整形する（整数ぴったりなら '19%'、端数があれば '7.4%'）。"""
+    if v is None:
+        return "--"
+    vf = round(float(v), 1)
+    if abs(vf - round(vf)) < 0.05:
+        return f"{int(round(vf))}%"
+    return f"{vf:.1f}%"
+
+
+def _used_note(used_pct):
+    """ツールチップ用の消費%表記を返す。"""
+    if used_pct is None:
+        return ""
+    s = _fmt_pct(used_pct)
+    return T(f"消費 {s}", f"{s} used")
+
+
 def read_tail_lines(path, max_bytes):
     if not os.path.isfile(path):
         return []
@@ -417,9 +450,10 @@ def collect_aos_usage(now, cache=None, usage_path=None):
     cutoff_5h = now - 5 * 3600
     cutoff_hour_30d = int(cutoff_30d // 3600) * 3600
 
-    c_all = cache.get("aos_usage_v3") if isinstance(cache, dict) else None
+    c_all = cache.get("aos_usage_v4") if isinstance(cache, dict) else None
     files_cache = dict(c_all.get("files") or {}) if isinstance(c_all, dict) else {}
     go_keywords = ("go_allowance_usd", "grok-", "glm-", "kimi-", "qwen", "minimax", "deepseek")
+    non_claude_prefixes = ("gpt-", "o1", "o3", "o4", "codex", "gemini", "grok", "deepseek", "glm", "kimi", "qwen", "minimax")
 
     active_paths = set()
     all_go_rows = []
@@ -503,11 +537,13 @@ def collect_aos_usage(now, cache=None, usage_path=None):
 
                         if has_cl:
                             model = str(r.get("model") or "")
+                            ml = model.strip().lower()
                             actual = r.get("actualModels") or []
+                            is_other = bool(ml) and any(ml.startswith(px) for px in non_claude_prefixes)
                             is_claude = (
-                                "claude" in model.lower()
+                                "claude" in ml
                                 or any("claude" in str(m).lower() for m in actual)
-                                or (r.get("estimated_usd") is not None and not model.startswith("gpt-"))
+                                or (r.get("estimated_usd") is not None and not is_other)
                             )
                             if is_claude:
                                 t = r.get("tokens")
@@ -560,9 +596,10 @@ def collect_aos_usage(now, cache=None, usage_path=None):
             del files_cache[k]
 
     if isinstance(cache, dict):
-        cache["aos_usage_v3"] = {"files": files_cache}
+        cache["aos_usage_v4"] = {"files": files_cache}
         _mark_cache_deleted(cache, "aos_usage_v1")
         _mark_cache_deleted(cache, "aos_usage_v2")
+        _mark_cache_deleted(cache, "aos_usage_v3")
 
     claude_5h_tok = 0
     claude_5h_usd = 0.0
@@ -665,7 +702,8 @@ def collect_claude_projects(now, cache, force=False):
                 continue
 
             rows = []
-            seen_req = set()
+            req_best = {}
+            no_req_rows = []
             try:
                 with open(fp, encoding="utf-8", errors="ignore") as f:
                     for line in f:
@@ -678,11 +716,6 @@ def collect_claude_projects(now, cache, force=False):
                         ts = parse_iso(d.get("timestamp"))
                         if ts is None or ts < cutoff_24h:
                             continue
-                        req_id = d.get("requestId")
-                        if req_id:
-                            if req_id in seen_req:
-                                continue
-                            seen_req.add(req_id)
                         msg = d.get("message")
                         u = msg.get("usage") if isinstance(msg, dict) else None
                         if isinstance(u, dict):
@@ -693,12 +726,21 @@ def collect_claude_projects(now, cache, force=False):
                                 + int(u.get("output_tokens") or 0)
                             )
                             if tok > 0:
-                                rows.append([int(ts), tok])
-                                tot_24h += tok
-                                if ts >= cutoff_5h:
-                                    tot_5h += tok
+                                req_id = d.get("requestId")
+                                if req_id:
+                                    # 同一 requestId のストリーミング途中行と確定行がある場合は最大値（確定値）を採用
+                                    prev = req_best.get(req_id)
+                                    if prev is None or tok >= prev[1]:
+                                        req_best[req_id] = [int(ts), tok]
+                                else:
+                                    no_req_rows.append([int(ts), tok])
             except Exception:
                 pass
+            rows = list(req_best.values()) + no_req_rows
+            for ts_val, tok_val in rows:
+                tot_24h += tok_val
+                if ts_val >= cutoff_5h:
+                    tot_5h += tok_val
             proj_cache[fp] = {"sig": sig, "rows": rows}
 
     for k in list(proj_cache.keys()):
@@ -1193,12 +1235,13 @@ def _probe_claude_usage(now, cache, cfg, force=False):
         cache["claude_official_usage_v1"] = {"at": now, "data": parsed, "billing_mode": "subscription", "parse_error": False}
         return parsed
 
-    # API 従量課金／未ログイン状態なら 30 分バックオフして毎回の無駄な起動を避ける（強制更新時は即再試行）
-    backoff = 1800 if saw_api_billing else 300
+    # 一時的な未ログイン／画面遷移で永続ブロックしないよう 5 分バックオフにとどめる
+    backoff = 300
     saw_usage_screen = ("usage" in raw_out.lower() or "%" in raw_out) and not saw_api_billing and len(raw_out) > 200
     next_c = {**c, "retry_after": now + backoff, "parse_error": bool(saw_usage_screen)}
     if saw_api_billing:
-        next_c["billing_mode"] = "api_or_signed_out"
+        next_c["last_probe_note"] = "api_or_signed_out"
+    next_c.pop("billing_mode", None)
     cache["claude_official_usage_v1"] = next_c
     if cached_data and c.get("at") and (now - float(c["at"])) < 3600:
         return cached_data
@@ -1213,54 +1256,12 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
     week_path = os.path.join(ext_dir, "claude-week.json")
     limit_path = os.path.join(ext_dir, "claude-limit.json")
     hist_path = os.path.join(ext_dir, "claude-week-history.jsonl")
-    if sub_off is None:
-        sub_off = os.path.isfile(os.path.join(ext_dir, "claude-sub-off"))
 
+    # 過去の自動除外フラグが残っていてもクリアし、契約中なのに勝手に外される事故を防ぐ
     last_cl_ent = cache.get("claude_official_usage_v1") or {}
-    # 解約手続き(claude-sub-off)後でも契約期間が残っていれば公式 /usage から残量が取れるためそのまま表示する。
-    # 公式CLIが「API従量課金／未ログイン(api_or_signed_out)」を返して本当に枠が切れたときだけ古い記録を止め「契約なし」にする。
-    billing_ended = (last_cl_ent.get("billing_mode") == "api_or_signed_out") and not isinstance(official_override, dict)
-    if billing_ended and (official_override is None or skip_probe or (last_cl_ent.get("retry_after") and now < float(last_cl_ent["retry_after"]))):
-        chat_5h, chat_24h = collect_claude_projects(now, cache, force=force_probe)
-        tok_5h = max(aos["claude_5h_tok"], chat_5h)
-        tok_24h = max(aos["claude_24h_tok"], chat_24h)
-        off_tip1 = T("Claude 単体プラン 契約なし（期間終了・未ログイン）", "Claude standalone plan inactive")
-        views = [
-            {
-                "key": "5h",
-                "slot": "5h",
-                "sub": T("契約なし", "Inactive"),
-                "mode": "percent",
-                "percent": None,
-                "center": "—",
-                "status": "none",
-                "tip1": off_tip1,
-                "tip2": T(f"直近5時間 {fmt_tokens(tok_5h)}", f"last 5h {fmt_tokens(tok_5h)} tokens") + CLICK,
-            },
-            {
-                "key": "week",
-                "slot": "week",
-                "sub": T("契約なし", "Inactive"),
-                "mode": "percent",
-                "percent": None,
-                "center": "—",
-                "status": "none",
-                "tip1": off_tip1,
-                "tip2": T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens") + usd_note(aos["claude_24h_usd"]) + CLICK,
-            },
-            {
-                "key": "extra",
-                "slot": "extra",
-                "sub": T("契約なし", "Inactive"),
-                "mode": "percent",
-                "percent": None,
-                "center": "—",
-                "status": "none",
-                "tip1": off_tip1,
-                "tip2": T("Gemini 契約内の別枠は Gemini の段で確認できます", "Check Gemini's extra pool slot") + CLICK,
-            },
-        ]
-        return {"id": "claude", "label": "Claude", "views": views, "plan_label": T("契約なし", "Inactive"), "sub_ended": True}
+    if isinstance(last_cl_ent, dict) and last_cl_ent.get("billing_mode") == "api_or_signed_out":
+        last_cl_ent = {k: v for k, v in last_cl_ent.items() if k != "billing_mode"}
+        cache["claude_official_usage_v1"] = last_cl_ent
 
     week_used = None
     week_resets = None
@@ -1271,7 +1272,8 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
                 w = json.load(f)
             u = w.get("used")
             if isinstance(u, (int, float)):
-                week_used = round(max(0.0, min(1.0, float(u))) * 100)
+                uf = float(u)
+                week_used = round(max(0.0, min(100.0, uf * 100.0 if uf <= 1.0 else uf)), 1)
             week_resets = parse_iso(w.get("resetsAt"))
             updated_at = parse_iso(w.get("at"))
         except Exception:
@@ -1285,7 +1287,6 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
     is_cli_official = False
 
     # 直近24時間以内に判明した公式プラン名だけ「週のみプランか」の判定に使う（古いキャッシュの誤表示を防ぐ）
-    last_cl_ent = cache.get("claude_official_usage_v1") or {}
     last_cl_data = last_cl_ent.get("data") if isinstance(last_cl_ent.get("data"), dict) else None
     last_cl_at = last_cl_ent.get("at")
     known_plan_name = (
@@ -1310,26 +1311,39 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
         plan_changed = bool(cli_plan and cache.get("claude_last_plan") and cli_plan != cache.get("claude_last_plan"))
         if cli_plan:
             cache["claude_last_plan"] = cli_plan
-        if updated_at is None or cli_at >= updated_at or force_probe or plan_changed or official_override is not _UNSET:
+        cli_is_newer = (
+            updated_at is None
+            or cli_at >= updated_at
+            or force_probe
+            or plan_changed
+            or official_override is not _UNSET
+        )
+        if cli_is_newer:
             if cli_official.get("week_used") is not None:
-                week_used = round(float(cli_official["week_used"]))
+                week_used = round(max(0.0, min(100.0, float(cli_official["week_used"]))), 1)
                 if cli_official.get("week_resets"):
                     week_resets = cli_official["week_resets"]
                 updated_at = cli_at
                 is_cli_official = True
             if cli_official.get("five_used") is not None:
-                five_used = round(float(cli_official["five_used"]))
+                five_used = round(max(0.0, min(100.0, float(cli_official["five_used"]))), 1)
                 five_resets = cli_official.get("five_resets")
                 is_cli_official = True
+        elif cli_official.get("five_used") is not None and five_used is None:
+            five_used = round(max(0.0, min(100.0, float(cli_official["five_used"]))), 1)
+            five_resets = cli_official.get("five_resets")
+        if cli_official.get("extra_weeks"):
             extra_weeks = cli_official.get("extra_weeks") or []
 
     oauth = None
     if not skip_probe and not is_cli_official and (week_used is None or not updated_at or now - updated_at > 6 * 3600):
         oauth = collect_claude_oauth(now, cache, cfg or {})
     if oauth and oauth.get("week"):
-        week_used = round(oauth["week"]["used"])
-        week_resets = oauth["week"]["resets"]
-        updated_at = oauth.get("at") or now
+        oa_at = oauth.get("at") or now
+        if week_used is None or updated_at is None or oa_at >= updated_at:
+            week_used = round(max(0.0, min(100.0, float(oauth["week"]["used"]))), 1)
+            week_resets = oauth["week"]["resets"]
+            updated_at = oa_at
     if five_used is None and not is_cli_official:
         for hl in reversed(read_tail_lines(hist_path, max_bytes=32_000)):
             if "fiveLast" not in hl:
@@ -1338,29 +1352,33 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
                 hd = json.loads(hl)
                 fl = hd.get("fiveLast")
                 if isinstance(fl, (int, float)):
+                    hat = parse_iso(hd.get("at"))
                     fr = parse_iso(hd.get("fiveLastResetsAt"))
                     if fr and fr <= now:
-                        five_used = 0
+                        five_used = 0.0
                         five_resets = fr
-                    else:
-                        five_used = round(max(0.0, min(1.0, float(fl))) * 100)
-                        five_resets = fr
+                        break
+                    if hat is not None and (now - hat) > 6 * 3600 and not fr:
+                        continue
+                    ff = float(fl)
+                    five_used = round(max(0.0, min(100.0, ff * 100.0 if ff <= 1.0 else ff)), 1)
+                    five_resets = fr
                     break
             except Exception:
                 pass
 
     if oauth and oauth.get("five"):
-        five_used = round(oauth["five"]["used"])
+        five_used = round(max(0.0, min(100.0, float(oauth["five"]["used"]))), 1)
         five_resets = oauth["five"]["resets"]
 
     # リセット時刻を既に過ぎている古い記録ならリセット済み（残り100%）として扱う
     five_reset_passed = False
     if five_used is not None and five_resets and now >= five_resets:
-        five_used = 0
+        five_used = 0.0
         five_reset_passed = True
     week_reset_passed = False
     if week_used is not None and week_resets and now >= week_resets:
-        week_used = 0
+        week_used = 0.0
         week_reset_passed = True
 
     limit_active = None
@@ -1407,28 +1425,38 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
 
     # 1) 5時間スロット
     if five_used is not None:
-        rem5 = max(0, 100 - five_used)
+        rem5, used5_f, rem5_f = _pct_pair(used=five_used)
         rst5 = T("（リセット済み）", " (reset)") if five_reset_passed else (
             T(f"（{fmt_jst(five_resets)} に戻る）", f" (resets {fmt_jst(five_resets)})") if five_resets else ""
         )
         stale5 = is_stale and not five_reset_passed
         age5 = T(f"・{stale_str}の記録", f" · {stale_str}") if stale5 else ""
-        pace5 = compute_pace_note(five_used, five_resets, 5 * 3600, now)
+        pace5 = compute_pace_note(used5_f, five_resets, 5 * 3600, now)
+        parts5 = [_used_note(used5_f), T(f"5時間 {fmt_tokens(tok_5h)}", f"5h {fmt_tokens(tok_5h)} tokens")]
+        if aos["claude_5h_usd"] > 0:
+            parts5.append(T(f"目安 ${aos['claude_5h_usd']:.1f}", f"~${aos['claude_5h_usd']:.1f}"))
+        if pace5:
+            parts5.append(pace5)
+        if rec_str:
+            parts5.append(rec_str)
         views.append({
             "key": "5h",
             "slot": "5h",
             "sub": with_stale_sub(T("5時間", "5h"), stale5),
             "mode": "percent",
             "percent": rem5,
+            "used_percent": used5_f,
+            "remaining_percent": rem5_f,
             "center": f"{rem5}%",
             "status": rem_status(rem5),
             "stale": stale5,
             "pace": pace5,
-            "tip1": T(f"Claude{plan_tag}  5時間 残り {rem5}%{rst5}{age5}", f"Claude{plan_tag}  5h: {rem5}% left{rst5}{age5}"),
-            "tip2": T(f"5時間消費 {fmt_tokens(tok_5h)}", f"5h used {fmt_tokens(tok_5h)} tokens") + usd_note(aos['claude_5h_usd']) + (SEP + pace5 if pace5 else "") + (SEP + rec_str if rec_str else "") + CLICK,
+            "tip1": T(f"Claude{plan_tag}  5時間 残り {_fmt_pct(rem5_f)}{rst5}{age5}", f"Claude{plan_tag}  5h: {_fmt_pct(rem5_f)} left{rst5}{age5}"),
+            "tip2": SEP.join(parts5) + CLICK,
         })
     else:
-        rem_w_note = T(f"週間 残り {max(0, 100 - week_used)}%", f"week {max(0, 100 - week_used)}% left") if week_used is not None else ""
+        rem_w_tmp, used_w_tmp, rem_w_f_tmp = _pct_pair(used=week_used) if week_used is not None else (None, None, None)
+        rem_w_note = T(f"週間 残り {_fmt_pct(rem_w_f_tmp)}（消費 {_fmt_pct(used_w_tmp)}）", f"week {_fmt_pct(rem_w_f_tmp)} left ({_fmt_pct(used_w_tmp)} used)") if week_used is not None else ""
         parts5 = [T(f"直近5時間 {fmt_tokens(tok_5h)}", f"last 5h {fmt_tokens(tok_5h)} tokens")]
         if aos["claude_5h_usd"] > 0:
             parts5.append(T(f"目安 ${aos['claude_5h_usd']:.1f}", f"~${aos['claude_5h_usd']:.1f}"))
@@ -1449,6 +1477,8 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "sub": sub5,
             "mode": "percent",
             "percent": None,
+            "used_percent": None,
+            "remaining_percent": None,
             "center": "—",
             "status": "none",
             "tip1": tip1_5,
@@ -1463,19 +1493,21 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "sub": T("週間", "Week"),
             "mode": "percent",
             "percent": 0,
+            "used_percent": 100.0,
+            "remaining_percent": 0.0,
             "center": "0%",
             "status": "danger",
             "tip1": f"Claude{plan_tag}  {limit_active}",
-            "tip2": T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens") + usd_note(aos['claude_24h_usd']) + CLICK,
+            "tip2": SEP.join([_used_note(100.0), T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens")]) + usd_note(aos['claude_24h_usd']) + CLICK,
         })
     elif week_used is not None:
-        rem_w = max(0, 100 - week_used)
+        rem_w, used_w_f, rem_w_f = _pct_pair(used=week_used)
         rst_w = T("（リセット済み）", " (reset)") if week_reset_passed else (
             T(f"（{fmt_jst(week_resets)} に戻る）", f" (resets {fmt_jst(week_resets)})") if week_resets else ""
         )
         age_w = T(f"・{stale_str}の記録", f" · {stale_str}") if stale_w else ""
-        pace_w = compute_pace_note(week_used, week_resets, 7 * 86400, now)
-        parts = [T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens")]
+        pace_w = compute_pace_note(used_w_f, week_resets, 7 * 86400, now)
+        parts = [_used_note(used_w_f), T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens")]
         if aos["claude_24h_usd"] > 0:
             parts.append(T(f"目安 ${aos['claude_24h_usd']:.1f}", f"~${aos['claude_24h_usd']:.1f}"))
         if pace_w:
@@ -1488,11 +1520,13 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "sub": with_stale_sub(T("週間", "Week"), stale_w),
             "mode": "percent",
             "percent": rem_w,
+            "used_percent": used_w_f,
+            "remaining_percent": rem_w_f,
             "center": f"{rem_w}%",
             "status": rem_status(rem_w),
             "stale": stale_w,
             "pace": pace_w,
-            "tip1": T(f"Claude{plan_tag}  週間 残り {rem_w}%{rst_w}{age_w}", f"Claude{plan_tag}  Week: {rem_w}% left{rst_w}{age_w}"),
+            "tip1": T(f"Claude{plan_tag}  週間 残り {_fmt_pct(rem_w_f)}{rst_w}{age_w}", f"Claude{plan_tag}  Week: {_fmt_pct(rem_w_f)} left{rst_w}{age_w}"),
             "tip2": SEP.join(parts) + CLICK,
         })
     else:
@@ -1502,6 +1536,8 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "sub": T("未取得", "N/A"),
             "mode": "percent",
             "percent": None,
+            "used_percent": None,
+            "remaining_percent": None,
             "center": "--",
             "status": "none",
             "tip1": T("Claude  週間枠 未取得", "Claude  Weekly limit unavailable"),
@@ -1521,12 +1557,13 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
         ename = str(ew.get("name") or "Extra").strip()
         ew_rst = ew.get("resets")
         ew_passed = bool(isinstance(ew_rst, (int, float)) and ew_rst > 0 and now >= float(ew_rst))
-        ew_rem = 100 if ew_passed else max(0, 100 - round(float(ew.get("used") or 0)))
+        ew_used_raw = 0.0 if ew_passed else float(ew.get("used") or 0.0)
+        ew_rem, ew_used_f, ew_rem_f = _pct_pair(used=ew_used_raw)
         ew_rst_s = T("（リセット済み）", " (reset)") if ew_passed else (
             T(f"（{fmt_jst(ew_rst)} に戻る）", f" (resets {fmt_jst(ew_rst)})") if ew_rst else ""
         )
         other_notes = [f"{str(o.get('name') or 'Other').strip()} {_ew_rem(o)}%" for o in ranked[1:3]]
-        parts_ew = []
+        parts_ew = [_used_note(ew_used_f)]
         if other_notes:
             parts_ew.append(T("ほか " + "・".join(other_notes), "also " + ", ".join(other_notes)))
         parts_ew.append(T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens"))
@@ -1538,9 +1575,11 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "sub": ename[:6],
             "mode": "percent",
             "percent": ew_rem,
+            "used_percent": ew_used_f,
+            "remaining_percent": ew_rem_f,
             "center": f"{ew_rem}%",
             "status": rem_status(ew_rem),
-            "tip1": T(f"Claude ({ename})  別枠 残り {ew_rem}%{ew_rst_s}", f"Claude ({ename})  Pool: {ew_rem}% left{ew_rst_s}"),
+            "tip1": T(f"Claude ({ename})  別枠 残り {_fmt_pct(ew_rem_f)}{ew_rst_s}", f"Claude ({ename})  Pool: {_fmt_pct(ew_rem_f)} left{ew_rst_s}"),
             "tip2": SEP.join(parts_ew) + CLICK,
         })
     else:
@@ -1550,13 +1589,15 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "sub": T("別枠なし", "No extra"),
             "mode": "percent",
             "percent": None,
+            "used_percent": None,
+            "remaining_percent": None,
             "center": "—",
             "status": "none",
             "tip1": T("Claude  別枠・月間枠なし", "Claude  No extra or monthly limit"),
             "tip2": T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens") + usd_note(aos['claude_24h_usd']) + CLICK,
         })
 
-    res = {"id": "claude", "label": "Claude", "views": views}
+    res = {"id": "claude", "label": "Claude", "views": views, "sub_ended": False}
     if disp_plan:
         res["plan_label"] = disp_plan
     return res
@@ -1800,11 +1841,46 @@ def _probe_codex_usage(now, cache, cfg, force=False):
     return None
 
 
+def parse_codex_token_events(fp):
+    """Codex セッション JSONL から各 token_count のタイムスタンプ別トークン増分を正確に抽出する。"""
+    events = []
+    prev_tot = 0
+    try:
+        with open(fp, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if "token_count" not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                ts = parse_iso(d.get("timestamp"))
+                p = d.get("payload")
+                if not isinstance(p, dict):
+                    continue
+                info = p.get("info")
+                if not isinstance(info, dict):
+                    continue
+                tu = info.get("total_token_usage")
+                if not isinstance(tu, dict):
+                    continue
+                tot = int(tu.get("total_tokens") or 0)
+                if tot > prev_tot:
+                    inc = tot - prev_tot
+                    if ts is not None:
+                        events.append([int(ts), inc])
+                    prev_tot = tot
+    except Exception:
+        pass
+    return events
+
+
 def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNSET):
     dt_now = datetime.fromtimestamp(now, tz=JST)
-    codex_cache = cache.setdefault("codex_v3", {})
+    codex_cache = cache.setdefault("codex_v4", {})
     cache.pop("codex", None)
     cache.pop("codex_v2", None)
+    cache.pop("codex_v3", None)
     official = _probe_codex_usage(now, cache, cfg or {}, force=force_plan) if official_override is _UNSET else official_override
     latest_rl = official.get("rl") if isinstance(official, dict) else None
     latest_ts = official.get("at") if isinstance(official, dict) else None
@@ -1848,10 +1924,12 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
                 ts = ent.get("ts")
                 tok = int(ent.get("tok") or 0)
                 bal = ent.get("bal")
+                evs = ent.get("evs")
             else:
                 rl, ts, tok = parse_codex_tail(fp, 96_000)
                 if rl is None and tok == 0 and st.st_size > 96_000 and st.st_mtime >= cutoff_24h:
                     rl, ts, tok = parse_codex_tail(fp, 512_000)
+                evs = parse_codex_token_events(fp) if st.st_mtime >= cutoff_24h else []
                 bal = None
                 if isinstance(rl, dict):
                     cr = rl.get("credits") or {}
@@ -1860,7 +1938,7 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
                             bal = float(cr["balance"])
                         except Exception:
                             bal = None
-                codex_cache[fp] = {"sig": sig, "rl": rl, "ts": ts, "tok": tok, "bal": bal}
+                codex_cache[fp] = {"sig": sig, "rl": rl, "ts": ts, "tok": tok, "bal": bal, "evs": evs}
 
             if rl is not None and not is_rpc_official:
                 if latest_rl is None or (ts and (latest_ts is None or ts > latest_ts)):
@@ -1868,10 +1946,17 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
                     latest_ts = ts
             if isinstance(bal, (int, float)) and bal > peak_bal:
                 peak_bal = float(bal)
-            if tok > 0 and st.st_mtime >= cutoff_24h:
-                tok_24h += tok
-                if st.st_mtime >= cutoff_5h:
-                    tok_5h += tok
+            if st.st_mtime >= cutoff_24h:
+                if isinstance(evs, list) and evs:
+                    for ev_ts, ev_tok in evs:
+                        if ev_ts >= cutoff_24h:
+                            tok_24h += ev_tok
+                            if ev_ts >= cutoff_5h:
+                                tok_5h += ev_tok
+                elif tok > 0:
+                    tok_24h += tok
+                    if st.st_mtime >= cutoff_5h:
+                        tok_5h += tok
 
     for k in list(codex_cache.keys()):
         if k not in active_keys:
@@ -1960,11 +2045,10 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
         rst = wobj.get("resets_at")
         reset_passed = bool(isinstance(rst, (int, float)) and now >= float(rst))
         if reset_passed:
-            rem_pct = 100
+            rem_pct, used_f, rem_f = _pct_pair(used=0.0)
             rst_str = T("（リセット済み）", " (reset)")
         else:
-            used_pct = round(max(0.0, min(100.0, float(wobj["used_percent"]))))
-            rem_pct = max(0, 100 - used_pct)
+            rem_pct, used_f, rem_f = _pct_pair(used=float(wobj["used_percent"]))
             rst_str = T(f"（{fmt_jst(rst)} に戻る）", f" (resets {fmt_jst(rst)})") if rst else ""
         h = max(1, int(wmin // 60))
         short_lbl_ja = "1日" if h == 24 else f"{h}時間"
@@ -1972,7 +2056,10 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
         st = "warn" if (rem_pct == 0 and has_balance) else rem_status(rem_pct)
         stale5 = is_stale and not reset_passed
         age5 = T(f"・{stale_str}の記録", f" · {stale_str}") if stale5 else ""
-        parts = [T(f"5時間 {fmt_tokens(tok_5h)}", f"5h {fmt_tokens(tok_5h)} tokens")]
+        pace5 = compute_pace_note(used_f, rst, wmin * 60, now) if not reset_passed else None
+        parts = [_used_note(used_f), T(f"5時間 {fmt_tokens(tok_5h)}", f"5h {fmt_tokens(tok_5h)} tokens")]
+        if pace5:
+            parts.append(pace5)
         if rec_note:
             parts.append(rec_note)
         views.append({
@@ -1981,10 +2068,13 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
             "sub": with_stale_sub(T(short_lbl_ja, short_lbl_en), stale5),
             "mode": "percent",
             "percent": rem_pct,
+            "used_percent": used_f,
+            "remaining_percent": rem_f,
             "center": f"{rem_pct}%",
             "status": st,
             "stale": stale5,
-            "tip1": T(f"Codex{plan_tag}  {short_lbl_ja} 残り {rem_pct}%{rst_str}{age5}", f"Codex{plan_tag}  {short_lbl_en}: {rem_pct}% left{rst_str}{age5}"),
+            "pace": pace5,
+            "tip1": T(f"Codex{plan_tag}  {short_lbl_ja} 残り {_fmt_pct(rem_f)}{rst_str}{age5}", f"Codex{plan_tag}  {short_lbl_en}: {_fmt_pct(rem_f)} left{rst_str}{age5}"),
             "tip2": SEP.join(parts) + CLICK,
         })
     else:
@@ -1992,10 +2082,10 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
         if win_week:
             w_rst = win_week[1].get("resets_at")
             if isinstance(w_rst, (int, float)) and now >= float(w_rst):
-                rem_w_tmp = 100
+                _, w_u_tmp, w_r_tmp = _pct_pair(used=0.0)
             else:
-                rem_w_tmp = max(0, 100 - round(max(0.0, min(100.0, float(win_week[1]["used_percent"])))))
-            w_note = T(f"週間 残り {rem_w_tmp}%", f"week {rem_w_tmp}% left")
+                _, w_u_tmp, w_r_tmp = _pct_pair(used=float(win_week[1]["used_percent"]))
+            w_note = T(f"週間 残り {_fmt_pct(w_r_tmp)}（消費 {_fmt_pct(w_u_tmp)}）", f"week {_fmt_pct(w_r_tmp)} left ({_fmt_pct(w_u_tmp)} used)")
         parts5 = [T(f"直近5時間 {fmt_tokens(tok_5h)}", f"last 5h {fmt_tokens(tok_5h)} tokens")]
         if w_note:
             parts5.append(w_note)
@@ -2005,6 +2095,8 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
             "sub": T("週のみ", "Wk only") if win_week else T("未取得", "N/A"),
             "mode": "percent",
             "percent": None,
+            "used_percent": None,
+            "remaining_percent": None,
             "center": "—",
             "status": "none",
             "tip1": T(f"Codex{plan_tag}  5時間枠なし（週間枠のみのプラン）", f"Codex{plan_tag}  No 5h limit (weekly-only plan)") if win_week else T("Codex  5時間枠 未取得", "Codex  5h limit unavailable"),
@@ -2013,23 +2105,25 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
 
     # 2) 週間スロット（公式）
     if win_week:
-        _, wobj = win_week
+        wmin_w, wobj = win_week
         rst = wobj.get("resets_at")
         reset_passed = bool(isinstance(rst, (int, float)) and now >= float(rst))
         if reset_passed:
-            rem_pct = 100
+            rem_pct, used_f, rem_f = _pct_pair(used=0.0)
             rst_str = T("（リセット済み）", " (reset)")
         else:
-            used_pct = round(max(0.0, min(100.0, float(wobj["used_percent"]))))
-            rem_pct = max(0, 100 - used_pct)
+            rem_pct, used_f, rem_f = _pct_pair(used=float(wobj["used_percent"]))
             rst_str = T(f"（{fmt_jst(rst)} に戻る）", f" (resets {fmt_jst(rst)})") if rst else ""
         st = "warn" if (rem_pct == 0 and has_balance) else rem_status(rem_pct)
         stale_w = is_stale and not reset_passed
         age_w = T(f"・{stale_str}の記録", f" · {stale_str}") if stale_w else ""
-        parts = []
+        pace_w = compute_pace_note(used_f, rst, wmin_w * 60, now) if not reset_passed else None
+        parts = [_used_note(used_f)]
         if bal_note:
             parts.append(bal_note)
         parts.append(T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens"))
+        if pace_w:
+            parts.append(pace_w)
         if rec_note:
             parts.append(rec_note)
         views.append({
@@ -2038,10 +2132,13 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
             "sub": with_stale_sub(T("週間", "Week"), stale_w),
             "mode": "percent",
             "percent": rem_pct,
+            "used_percent": used_f,
+            "remaining_percent": rem_f,
             "center": f"{rem_pct}%",
             "status": st,
             "stale": stale_w,
-            "tip1": T(f"Codex{plan_tag}  週間 残り {rem_pct}%{rst_str}{age_w}", f"Codex{plan_tag}  Week: {rem_pct}% left{rst_str}{age_w}"),
+            "pace": pace_w,
+            "tip1": T(f"Codex{plan_tag}  週間 残り {_fmt_pct(rem_f)}{rst_str}{age_w}", f"Codex{plan_tag}  Week: {_fmt_pct(rem_f)} left{rst_str}{age_w}"),
             "tip2": SEP.join(parts) + CLICK,
         })
     else:
@@ -2051,6 +2148,8 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
             "sub": T("未取得", "N/A"),
             "mode": "percent",
             "percent": None,
+            "used_percent": None,
+            "remaining_percent": None,
             "center": "--",
             "status": "none",
             "tip1": T("Codex  週間枠 未取得", "Codex  Weekly limit unavailable"),
@@ -2060,7 +2159,7 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
     # 3) その他スロット（追加クレジット残高、またはモデル別の別枠プールがあれば表示）
     if has_balance and credits_bal is not None:
         base_cr = max(peak_bal, credits_bal, 1.0)
-        rem_cr = max(0, min(100, round((credits_bal / base_cr) * 100.0)))
+        rem_cr, used_cr_f, rem_cr_f = _pct_pair(remaining=(credits_bal / base_cr) * 100.0)
         ep_note = (
             T(f"別枠({codex_extra_pool['name']}) 残{codex_extra_pool['rem']}%・", f"pool({codex_extra_pool['name']}) {codex_extra_pool['rem']}% left · ")
             if codex_extra_pool
@@ -2072,31 +2171,40 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
             "sub": with_stale_sub(T("残クレ", "Credits"), is_stale),
             "mode": "percent",
             "percent": rem_cr,
+            "used_percent": used_cr_f,
+            "remaining_percent": rem_cr_f,
             "center": f"{rem_cr}%",
             "status": rem_status(rem_cr),
             "stale": is_stale,
-            "tip1": T(f"Codex{plan_tag}  追加クレジット 残り {rem_cr}%（{credits_bal:,.0f} / {base_cr:,.0f}）", f"Codex{plan_tag}  extra credits: {rem_cr}% left ({credits_bal:,.0f} / {base_cr:,.0f})"),
-            "tip2": ep_note + T("週間枠を使い切ってもこの残高から稼働（過去最大残高比）", "used after weekly limit (vs peak balance)") + CLICK,
+            "tip1": T(f"Codex{plan_tag}  追加クレジット 残り {_fmt_pct(rem_cr_f)}（{credits_bal:,.0f} / {base_cr:,.0f}）", f"Codex{plan_tag}  extra credits: {_fmt_pct(rem_cr_f)} left ({credits_bal:,.0f} / {base_cr:,.0f})"),
+            "tip2": _used_note(used_cr_f) + SEP + ep_note + T("週間枠を使い切ってもこの残高から稼働（過去最大残高比）", "used after weekly limit (vs peak balance)") + CLICK,
         })
     elif codex_extra_pool is not None:
-        ep_rem = codex_extra_pool["rem"]
         ep_rst = codex_extra_pool.get("resets_at")
         ep_passed = bool(isinstance(ep_rst, (int, float)) and ep_rst > 0 and now >= float(ep_rst))
+        ep_rem, ep_used_f, ep_rem_f = _pct_pair(remaining=100.0 if ep_passed else float(codex_extra_pool["rem"]))
         ep_rst_s = T("（リセット済み）", " (reset)") if ep_passed else (
             T(f"（{fmt_jst(ep_rst)} に戻る）", f" (resets {fmt_jst(ep_rst)})") if ep_rst else ""
         )
         ep_name = codex_extra_pool["name"]
+        ep_parts = [_used_note(ep_used_f)]
+        if rec_note:
+            ep_parts.append(rec_note)
+        else:
+            ep_parts.append(T(f"24時間 {fmt_tokens(tok_24h)} トークン", f"24h {fmt_tokens(tok_24h)} tokens"))
         views.append({
             "key": "extra",
             "slot": "extra",
             "sub": with_stale_sub(ep_name[:6], is_stale and not ep_passed),
             "mode": "percent",
             "percent": ep_rem,
+            "used_percent": ep_used_f,
+            "remaining_percent": ep_rem_f,
             "center": f"{ep_rem}%",
             "status": rem_status(ep_rem),
             "stale": is_stale and not ep_passed,
-            "tip1": T(f"Codex{plan_tag}  別枠({ep_name}) 残り {ep_rem}%{ep_rst_s}", f"Codex{plan_tag}  Pool({ep_name}): {ep_rem}% left{ep_rst_s}"),
-            "tip2": (rec_note + CLICK) if rec_note else (T(f"24時間 {fmt_tokens(tok_24h)} トークン", f"24h {fmt_tokens(tok_24h)} tokens") + CLICK),
+            "tip1": T(f"Codex{plan_tag}  別枠({ep_name}) 残り {_fmt_pct(ep_rem_f)}{ep_rst_s}", f"Codex{plan_tag}  Pool({ep_name}): {_fmt_pct(ep_rem_f)} left{ep_rst_s}"),
+            "tip2": SEP.join(ep_parts) + CLICK,
         })
     else:
         views.append({
@@ -2105,6 +2213,8 @@ def collect_codex(now, cache, cfg=None, force_plan=False, official_override=_UNS
             "sub": T("残クレなし", "No credits"),
             "mode": "percent",
             "percent": None,
+            "used_percent": None,
+            "remaining_percent": None,
             "center": "—",
             "status": "none",
             "tip1": T(f"Codex{plan_tag}  追加クレジット・月間枠なし", f"Codex{plan_tag}  No extra credits or monthly limit"),
@@ -2978,7 +3088,7 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
     if not official and not active_reset and gcli["has_cli"] and u5 == 0.0 and u7 == 0.0:
         daily_cap = max(1, int(cfg.get("gemini_cli_daily_limit") or 1000))
         req_24h = gcli["req_24h"]
-        rem_d = max(0, round(100.0 * (1.0 - min(1.0, req_24h / float(daily_cap)))))
+        rem_d, used_d_f, rem_d_f = _pct_pair(used=(req_24h / float(daily_cap)) * 100.0)
         cli_tag = " (Gemini CLI)"
         view_day = {
             "key": "5h",
@@ -2986,13 +3096,15 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "sub": T("本日", "Today"),
             "mode": "percent",
             "percent": rem_d,
+            "used_percent": used_d_f,
+            "remaining_percent": rem_d_f,
             "center": f"{rem_d}%",
             "status": rem_status(rem_d),
             "tip1": T(
-                f"Gemini{cli_tag}  本日 残り {rem_d}%（{req_24h} / {daily_cap} 回）",
-                f"Gemini{cli_tag}  Today: {rem_d}% left ({req_24h} / {daily_cap} reqs)",
+                f"Gemini{cli_tag}  本日 残り {_fmt_pct(rem_d_f)}（{req_24h} / {daily_cap} 回）",
+                f"Gemini{cli_tag}  Today: {_fmt_pct(rem_d_f)} left ({req_24h} / {daily_cap} reqs)",
             ),
-            "tip2": T(
+            "tip2": _used_note(used_d_f) + SEP + T(
                 f"24時間 {fmt_tokens(gcli['tok_24h'])} トークン・上限は config.json で調整可",
                 f"24h {fmt_tokens(gcli['tok_24h'])} tokens · adjust cap in config.json",
             ) + CLICK,
@@ -3003,13 +3115,15 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "sub": T("7日", "7d"),
             "mode": "percent",
             "percent": rem_d,
+            "used_percent": used_d_f,
+            "remaining_percent": rem_d_f,
             "center": f"{rem_d}%",
             "status": rem_status(rem_d),
             "tip1": T(
                 f"Gemini{cli_tag}  7日間 {gcli['req_7d']} 回（{fmt_tokens(gcli['tok_7d'])} トークン）",
                 f"Gemini{cli_tag}  7d: {gcli['req_7d']} reqs ({fmt_tokens(gcli['tok_7d'])} tokens)",
             ),
-            "tip2": T(
+            "tip2": _used_note(used_d_f) + SEP + T(
                 f"本日 {req_24h} / {daily_cap} 回",
                 f"Today {req_24h} / {daily_cap} reqs",
             ) + CLICK,
@@ -3020,6 +3134,8 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "sub": T("トークン", "Tokens"),
             "mode": "tokens",
             "percent": None,
+            "used_percent": None,
+            "remaining_percent": None,
             "center": fmt_tokens(gcli["tok_24h"]),
             "status": "info",
             "tip1": T(
@@ -3050,18 +3166,17 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
         rst = official.get("gemini_5h_resets_at")
         rst_passed = bool(isinstance(rst, (int, float)) and rst > 0 and now >= float(rst))
         if rst_passed:
-            rem_f = 100.0
-            used_f = 0.0
-            rem_5h = 100
+            rem_5h, used_f, rem_f = _pct_pair(remaining=100.0)
             rst_s = T("（リセット済み）", " (reset)")
         else:
-            rem_f = max(0.0, min(100.0, float(official["gemini_5h_rem"])))
-            used_f = max(0.0, 100.0 - rem_f)
-            rem_5h = round(rem_f)
+            rem_5h, used_f, rem_f = _pct_pair(remaining=float(official["gemini_5h_rem"]))
             rst_s = T(f"（{fmt_jst(rst)} に戻る）", f" (resets {fmt_jst(rst)})") if rst else ""
         stale_5 = off_stale and not rst_passed
         age_5 = off_age_tag if stale_5 else ""
+        pace5 = compute_pace_note(used_f, rst, 5 * 3600, now) if not rst_passed else None
         parts = [T(f"消費 {used_f:.1f}%", f"{used_f:.1f}% used"), T(f"5時間 {fmt_tokens(t5)}", f"5h {fmt_tokens(t5)} tokens")]
+        if pace5:
+            parts.append(pace5)
         if rec_note:
             parts.append(rec_note)
         view_5h = {
@@ -3070,9 +3185,12 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "sub": with_stale_sub(T("5時間", "5h"), stale_5),
             "mode": "percent",
             "percent": rem_5h,
+            "used_percent": used_f,
+            "remaining_percent": rem_f,
             "center": f"{rem_5h}%",
             "status": rem_status(rem_5h),
             "stale": stale_5,
+            "pace": pace5,
             "tip1": T(f"Gemini{plan_tag}  5時間 残り {rem_f:.1f}%{rst_s}{age_5}", f"Gemini{plan_tag}  5h: {rem_f:.1f}% left{rst_s}{age_5}"),
             "tip2": SEP.join(parts) + CLICK,
         }
@@ -3084,10 +3202,12 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "sub": T("5時間", "5h"),
             "mode": "percent",
             "percent": 0,
+            "used_percent": 100.0,
+            "remaining_percent": 0.0,
             "center": "0%",
             "status": "danger",
             "tip1": T(f"Gemini{plan_tag}  5時間 上限中{rst_s}", f"Gemini{plan_tag}  5h: Limit reached{rst_s}"),
-            "tip2": T(f"消費 {fmt_tokens(t5)} トークン（目安 ${u5:.2f}・{plan_hint}）", f"{fmt_tokens(t5)} tokens used (est. ${u5:.2f} · {plan_hint})") + CLICK,
+            "tip2": _used_note(100.0) + SEP + T(f"消費 {fmt_tokens(t5)} トークン（目安 ${u5:.2f}・{plan_hint}）", f"{fmt_tokens(t5)} tokens used (est. ${u5:.2f} · {plan_hint})") + CLICK,
         }
     elif not win["active"]:
         view_5h = {
@@ -3096,14 +3216,16 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "sub": T("5時間", "5h"),
             "mode": "percent",
             "percent": 100,
+            "used_percent": 0.0,
+            "remaining_percent": 100.0,
             "center": "100%",
             "status": "ok",
             "tip1": T(f"Gemini{plan_tag}  5時間 残り 100%（リセット済み・目安 $0.00 / ${cap_5h:.0f}）", f"Gemini{plan_tag}  5h: 100% left (reset · est. $0.00 / ${cap_5h:.0f})"),
-            "tip2": T(f"消費 0 トークン（{plan_hint}）", f"0 tokens used ({plan_hint})") + CLICK,
+            "tip2": _used_note(0.0) + SEP + T(f"消費 0 トークン（{plan_hint}）", f"0 tokens used ({plan_hint})") + CLICK,
         }
     else:
-        used_pct = min(100.0, (u5 / cap_5h) * 100.0) if cap_5h > 0 else 0.0
-        rem_5h = max(0, round(100.0 - used_pct))
+        raw_used_5 = (u5 / cap_5h) * 100.0 if cap_5h > 0 else 0.0
+        rem_5h, used_5_f, rem_5_f = _pct_pair(used=raw_used_5)
         rst_s = T(f"{fmt_jst(win_end)} に戻る・", f"resets {fmt_jst(win_end)} · ") if win_end else ""
         view_5h = {
             "key": "5h",
@@ -3111,28 +3233,32 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "sub": T("5時間", "5h"),
             "mode": "percent",
             "percent": rem_5h,
+            "used_percent": used_5_f,
+            "remaining_percent": rem_5_f,
             "center": f"{rem_5h}%",
             "status": rem_status(rem_5h),
             "tip1": T(f"Gemini{plan_tag}  5時間 残り 約{rem_5h}%（{rst_s}目安 ${u5:.2f} / ${cap_5h:.0f}）", f"Gemini{plan_tag}  5h: ~{rem_5h}% left ({rst_s}est. ${u5:.2f} / ${cap_5h:.0f})"),
-            "tip2": T(f"消費 {fmt_tokens(t5)} トークン（{plan_hint}）", f"{fmt_tokens(t5)} tokens used ({plan_hint})") + CLICK,
+            "tip2": _used_note(used_5_f) + SEP + T(f"{fmt_tokens(t5)} トークン（{plan_hint}）", f"{fmt_tokens(t5)} tokens ({plan_hint})") + CLICK,
         }
 
     gm_parse_err = bool((cache.get("gemini_official_usage_v1") or {}).get("parse_error")) and not has_official
     fmt_warn = T("・公式画面の形式変更の可能性", " · official UI format may have changed") if gm_parse_err else ""
 
     def make_est_view(key, slot, sub, title, usd, cap, tok):
-        used_pct = min(100.0, (usd / cap) * 100.0) if cap > 0 else 0.0
-        rem = max(0, round(100.0 - used_pct))
+        raw_used = (usd / cap) * 100.0 if cap > 0 else 0.0
+        rem, used_f, rem_f = _pct_pair(used=raw_used)
         return {
             "key": key,
             "slot": slot,
             "sub": sub,
             "mode": "percent",
             "percent": rem,
+            "used_percent": used_f,
+            "remaining_percent": rem_f,
             "center": f"{rem}%",
             "status": rem_status(rem),
             "tip1": T(f"Gemini{est_tag}  {title} 残り 約{rem}%（目安 ${usd:.2f} / ${cap:.0f}）", f"Gemini{est_tag}  {title}: ~{rem}% left (est. ${usd:.2f} / ${cap:.0f})"),
-            "tip2": T(f"消費 {fmt_tokens(tok)} トークン（{plan_hint}{fmt_warn}）", f"{fmt_tokens(tok)} tokens used ({plan_hint}{fmt_warn})") + CLICK,
+            "tip2": _used_note(used_f) + SEP + T(f"{fmt_tokens(tok)} トークン（{plan_hint}{fmt_warn}）", f"{fmt_tokens(tok)} tokens ({plan_hint}{fmt_warn})") + CLICK,
         }
 
     # 週間ビュー: 公式 `/usage` が取れたら実測値を最優先
@@ -3140,18 +3266,17 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
         rst = official.get("gemini_week_resets_at")
         rst_passed = bool(isinstance(rst, (int, float)) and rst > 0 and now >= float(rst))
         if rst_passed:
-            rem_f = 100.0
-            used_f = 0.0
-            rem_w = 100
+            rem_w, used_f, rem_f = _pct_pair(remaining=100.0)
             rst_s = T("（リセット済み）", " (reset)")
         else:
-            rem_f = max(0.0, min(100.0, float(official["gemini_week_rem"])))
-            used_f = max(0.0, 100.0 - rem_f)
-            rem_w = round(rem_f)
+            rem_w, used_f, rem_f = _pct_pair(remaining=float(official["gemini_week_rem"]))
             rst_s = T(f"（{fmt_jst(rst)} に戻る）", f" (resets {fmt_jst(rst)})") if rst else ""
         stale_w = off_stale and not rst_passed
         age_w = off_age_tag if stale_w else ""
+        pace_w = compute_pace_note(used_f, rst, 7 * 86400, now) if not rst_passed else None
         parts = [T(f"消費 {used_f:.1f}%", f"{used_f:.1f}% used"), T(f"7日 {fmt_tokens(t7)}", f"7d {fmt_tokens(t7)} tokens")]
+        if pace_w:
+            parts.append(pace_w)
         if rec_note:
             parts.append(rec_note)
         view_week = {
@@ -3160,9 +3285,12 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "sub": with_stale_sub(T("週間", "Week"), stale_w),
             "mode": "percent",
             "percent": rem_w,
+            "used_percent": used_f,
+            "remaining_percent": rem_f,
             "center": f"{rem_w}%",
             "status": rem_status(rem_w),
             "stale": stale_w,
+            "pace": pace_w,
             "tip1": T(f"Gemini{plan_tag}  週間 残り {rem_f:.1f}%{rst_s}{age_w}", f"Gemini{plan_tag}  Week: {rem_f:.1f}% left{rst_s}{age_w}"),
             "tip2": SEP.join(parts) + CLICK,
         }
@@ -3177,20 +3305,18 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
         cg_rst = official.get("cg_week_resets_at") if has_cg_w else official.get("cg_5h_resets_at")
         cg_rst_passed = bool(isinstance(cg_rst, (int, float)) and cg_rst > 0 and now >= float(cg_rst))
         if cg_rst_passed:
-            cg_main_f = 100.0
-            cg_main_rem = 100
+            cg_main_rem, cg_used_f, cg_main_f = _pct_pair(remaining=100.0)
             cg_rst_s = T("（リセット済み）", " (reset)")
         else:
             raw_cg = official["cg_week_rem"] if has_cg_w else official["cg_5h_rem"]
-            cg_main_f = max(0.0, min(100.0, float(raw_cg)))
-            cg_main_rem = round(cg_main_f)
+            cg_main_rem, cg_used_f, cg_main_f = _pct_pair(remaining=float(raw_cg))
             cg_rst_s = T(f"（{fmt_jst(cg_rst)} に戻る）", f" (resets {fmt_jst(cg_rst)})") if cg_rst else ""
         stale_cg = off_stale and not cg_rst_passed
         age_cg = off_age_tag if stale_cg else ""
         extra_groups = official.get("extra_groups") if isinstance(official.get("extra_groups"), list) else []
         top_gname = extra_groups[0].get("name") if extra_groups else None
         cg_title = top_gname or "Claude・GPT"
-        cg_parts = []
+        cg_parts = [T(f"消費 {cg_used_f:.1f}%", f"{cg_used_f:.1f}% used")]
         if has_cg_w and official.get("cg_5h_rem") is not None:
             cg5_rst = official.get("cg_5h_resets_at")
             cg5_passed = bool(isinstance(cg5_rst, (int, float)) and cg5_rst > 0 and now >= float(cg5_rst))
@@ -3216,6 +3342,8 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "sub": with_stale_sub(cg_sub, stale_cg),
             "mode": "percent",
             "percent": cg_main_rem,
+            "used_percent": cg_used_f,
+            "remaining_percent": cg_main_f,
             "center": f"{cg_main_rem}%",
             "status": rem_status(cg_main_rem),
             "stale": stale_cg,
@@ -3229,6 +3357,8 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             "sub": T("別枠なし", "No extra"),
             "mode": "percent",
             "percent": None,
+            "used_percent": None,
+            "remaining_percent": None,
             "center": "—",
             "status": "none",
             "tip1": T(f"Gemini ({plan_label})  別枠データなし", f"Gemini ({plan_label})  No extra pool data"),
@@ -3424,7 +3554,7 @@ def _next_month_ts(iso_str):
     dt = datetime.fromtimestamp(ts, tz=timezone.utc)
     y = dt.year + (1 if dt.month == 12 else 0)
     m = 1 if dt.month == 12 else dt.month + 1
-    day = min(dt.day, 28)
+    day = min(dt.day, calendar.monthrange(y, m)[1])
     return dt.replace(year=y, month=m, day=day).timestamp()
 
 
@@ -3449,8 +3579,7 @@ def collect_cursor(now, cache, cfg=None, force=False, api_override=_UNSET):
             rst_ts = _next_month_ts(raw.get("startOfMonth"))
             rst_s = T(f"（{fmt_jst(rst_ts)} に戻る）", f" (resets {fmt_jst(rst_ts)})") if rst_ts else ""
             if isinstance(limit, (int, float)) and limit > 0:
-                rem_f = max(0.0, min(100.0, 100.0 * (1.0 - used / float(limit))))
-                rem = round(rem_f)
+                rem, used_f, rem_f = _pct_pair(used=(used / float(limit)) * 100.0)
                 rem_cnt = max(0, int(limit) - used)
                 v_month = {
                     "key": "extra",
@@ -3458,13 +3587,15 @@ def collect_cursor(now, cache, cfg=None, force=False, api_override=_UNSET):
                     "sub": T("月間", "Month"),
                     "mode": "percent",
                     "percent": rem,
+                    "used_percent": used_f,
+                    "remaining_percent": rem_f,
                     "center": f"{rem}%",
                     "status": rem_status(rem),
                     "tip1": T(
-                        f"Cursor ({plan_label})  Fast 残り {rem}%（残 {rem_cnt} / {int(limit)}）{rst_s}",
-                        f"Cursor ({plan_label})  Fast: {rem}% left ({rem_cnt} / {int(limit)}){rst_s}",
+                        f"Cursor ({plan_label})  Fast 残り {_fmt_pct(rem_f)}（残 {rem_cnt} / {int(limit)}）{rst_s}",
+                        f"Cursor ({plan_label})  Fast: {_fmt_pct(rem_f)} left ({rem_cnt} / {int(limit)}){rst_s}",
                     ),
-                    "tip2": T(f"今月 {used} 回使用", f"{used} requests used this cycle") + CLICK,
+                    "tip2": _used_note(used_f) + SEP + T(f"今月 {used} 回使用", f"{used} requests used this cycle") + CLICK,
                 }
                 v_week = dict(v_month, key="week", slot="week", sub=T("Fast枠", "Fast"))
                 v_5h = dict(v_month, key="5h", slot="5h", sub=T("Fast枠", "Fast"))
@@ -3615,7 +3746,7 @@ def collect_copilot(now, cache, cfg=None, force=False, api_override=_UNSET):
         prem_pct, prem_rem, prem_ent = _snap_pct(prem)
         chat_pct, _, _ = _snap_pct(chat)
         if prem_pct is not None:
-            rem_i = round(prem_pct)
+            rem_i, used_f, rem_f = _pct_pair(remaining=prem_pct)
             cnt_note = f" ({int(prem_rem)}/{int(prem_ent)})" if (prem_rem is not None and prem_ent is not None) else ""
             v_prem = {
                 "key": "extra",
@@ -3623,13 +3754,15 @@ def collect_copilot(now, cache, cfg=None, force=False, api_override=_UNSET):
                 "sub": T("月間", "Month"),
                 "mode": "percent",
                 "percent": rem_i,
+                "used_percent": used_f,
+                "remaining_percent": rem_f,
                 "center": f"{rem_i}%",
                 "status": rem_status(rem_i),
                 "tip1": T(
-                    f"GitHub Copilot ({plan_label})  Premium 残り {rem_i}%{cnt_note}{rst_s}",
-                    f"GitHub Copilot ({plan_label})  Premium: {rem_i}% left{cnt_note}{rst_s}",
+                    f"GitHub Copilot ({plan_label})  Premium 残り {_fmt_pct(rem_f)}{cnt_note}{rst_s}",
+                    f"GitHub Copilot ({plan_label})  Premium: {_fmt_pct(rem_f)} left{cnt_note}{rst_s}",
                 ),
-                "tip2": (
+                "tip2": _used_note(used_f) + SEP + (
                     T(f"Chat 残り {round(chat_pct)}%", f"Chat {round(chat_pct)}% left")
                     if chat_pct is not None
                     else T("プレミアムリクエスト残量", "Premium request quota")
@@ -3683,7 +3816,7 @@ def collect_opencode_db(now, cache=None):
         c7_ms = int((now - 7 * 86400) * 1000)
         c30_ms = int((now - 30 * 86400) * 1000)
 
-        ent = cache.get("opencode_db_v1") if isinstance(cache, dict) else None
+        ent = cache.get("opencode_db_v2") if isinstance(cache, dict) else None
         if isinstance(ent, dict) and ent.get("sig") == sig:
             rows_parsed = ent.get("rows") or []
         else:
@@ -3718,13 +3851,18 @@ def collect_opencode_db(now, cache=None):
                     continue
                 try:
                     d = json.loads(raw)
+                    # 他社APIプロバイダー（anthropic/openai等）のコストが OpenCode 枠へ誤混入しないよう除外
+                    prov = str(d.get("providerID") or d.get("provider") or "").strip().lower()
+                    if prov and "opencode" not in prov:
+                        continue
                     c = d.get("cost")
                     if isinstance(c, (int, float)) and c > 0:
                         rows_parsed.append([int(tc), float(c)])
                 except Exception:
                     pass
             if isinstance(cache, dict):
-                cache["opencode_db_v1"] = {"sig": sig, "rows": rows_parsed}
+                cache["opencode_db_v2"] = {"sig": sig, "rows": rows_parsed}
+                _mark_cache_deleted(cache, "opencode_db_v1")
 
         u5 = u7 = u30 = 0.0
         for tc, val in rows_parsed:
@@ -3776,24 +3914,26 @@ def collect_opencode(now, aos, cfg, cache=None):
 
     def make_view(key, slot, sub, title, usd, cap, hit_down):
         if hit_down and down_until:
-            rem = 0
+            rem, used_f, rem_f = _pct_pair(used=100.0)
             st = "danger"
             tip1 = T(f"OpenCode {plan_label}  {title} 残り 0%（{fmt_jst(down_until)} まで停止）", f"OpenCode {plan_label}  {title}: 0% left (paused until {fmt_jst(down_until)})")
         else:
-            used_pct = min(100.0, (usd / cap) * 100) if cap > 0 else 0.0
-            rem = max(0, round(100.0 - used_pct))
+            raw_used = (usd / cap) * 100.0 if cap > 0 else 0.0
+            rem, used_f, rem_f = _pct_pair(used=raw_used)
             st = rem_status(rem)
-            tip1 = T(f"OpenCode {plan_label}  {title} 残り {rem}%（目安 ${usd:.2f} / ${cap:.1f}）", f"OpenCode {plan_label}  {title}: {rem}% left (est. ${usd:.2f} / ${cap:.1f})")
+            tip1 = T(f"OpenCode {plan_label}  {title} 残り {_fmt_pct(rem_f)}（目安 ${usd:.2f} / ${cap:.1f}）", f"OpenCode {plan_label}  {title}: {_fmt_pct(rem_f)} left (est. ${usd:.2f} / ${cap:.1f})")
         return {
             "key": key,
             "slot": slot,
             "sub": sub,
             "mode": "percent",
             "percent": rem,
+            "used_percent": used_f,
+            "remaining_percent": rem_f,
             "center": f"{rem}%",
             "status": st,
             "tip1": tip1,
-            "tip2": T(f"5h ${usd_5h:.2f}・週 ${usd_w:.2f}・月 ${usd_m:.2f}・••• からプラン変更可", f"5h ${usd_5h:.2f} · week ${usd_w:.2f} · month ${usd_m:.2f} · change plan in •••") + CLICK,
+            "tip2": _used_note(used_f) + SEP + T(f"5h ${usd_5h:.2f}・週 ${usd_w:.2f}・月 ${usd_m:.2f}・••• からプラン変更可", f"5h ${usd_5h:.2f} · week ${usd_w:.2f} · month ${usd_m:.2f} · change plan in •••") + CLICK,
         }
 
     # 全AI共通の3スロット順: 1:5時間 -> 2:週間 -> 3:その他（OpenCode は月間枠）
@@ -3840,13 +3980,21 @@ def collect_custom(cfg):
                 for j, v in enumerate(raw if isinstance(raw, list) else [raw] if isinstance(raw, dict) else []):
                     if not isinstance(v, dict):
                         continue
-                    pct = v.get("percent")
-                    pct = max(0, min(100, round(float(pct)))) if isinstance(pct, (int, float)) and not isinstance(pct, bool) else None
+                    raw_pct = v.get("percent")
+                    raw_used = v.get("used_percent")
+                    if isinstance(raw_pct, (int, float)) and not isinstance(raw_pct, bool):
+                        pct, used_f, rem_f = _pct_pair(remaining=float(raw_pct))
+                    elif isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool):
+                        pct, used_f, rem_f = _pct_pair(used=float(raw_used))
+                    else:
+                        pct, used_f, rem_f = None, None, None
                     views.append({
                         "key": str(v.get("key") or f"v{j}"),
                         "sub": str(v.get("sub") or "")[:8],
                         "mode": "percent" if pct is not None else "tokens",
                         "percent": pct,
+                        "used_percent": used_f,
+                        "remaining_percent": rem_f,
                         "center": str(v.get("center") or (f"{pct}%" if pct is not None else "--"))[:5],
                         "status": v.get("status") or (rem_status(pct) if pct is not None else "info"),
                         "tip1": str(v.get("tip1") or (f"{label}  " + (T(f"残り {pct}%", f"{pct}% left") if pct is not None else ""))),
@@ -4062,19 +4210,6 @@ def main():
 
     # Claude / Codex / Gemini / Cursor / Copilot official usage probes run in parallel outside the cache lock
     ext_dir = _external_usage_dir()
-    week_path = os.path.join(ext_dir, "claude-week.json")
-    claude_sub_off = os.path.isfile(os.path.join(ext_dir, "claude-sub-off"))
-    claude_week_fresh = False
-    if not force_refresh and os.path.isfile(week_path):
-        try:
-            with open(week_path, encoding="utf-8") as f:
-                w = json.load(f)
-            uat = parse_iso(w.get("at"))
-            if uat and (now - uat) <= 300:
-                claude_week_fresh = True
-        except Exception:
-            pass
-
     cursor_installed = _cursor_present()
     copilot_installed = _copilot_present()
 
@@ -4094,8 +4229,7 @@ def main():
     claude_off = (
         cached_cl_ent.get("data")
         if (
-            cached_cl_ent.get("billing_mode") != "api_or_signed_out"
-            and isinstance(cached_cl_ent.get("data"), dict)
+            isinstance(cached_cl_ent.get("data"), dict)
             and isinstance(cached_cl_ent.get("at"), (int, float))
             and (now - float(cached_cl_ent["at"])) < 3600
         )
@@ -4125,7 +4259,7 @@ def main():
     copilot_off = None
 
     with ThreadPoolExecutor(max_workers=5) as ex:
-        fut_c = None if (claude_week_fresh or skip_claude_probe) else ex.submit(_probe_claude_usage, now, claude_cache_sub, cfg, force_refresh)
+        fut_c = None if skip_claude_probe else ex.submit(_probe_claude_usage, now, claude_cache_sub, cfg, force_refresh)
         fut_x = None if skip_codex_probe else ex.submit(_probe_codex_usage, now, codex_cache_sub, cfg, force_refresh)
         fut_g = None if skip_gemini_probe else ex.submit(_probe_gemini_usage, now, gemini_cache_sub, cfg, force_refresh)
         fut_cur = None if skip_cursor_probe else ex.submit(_probe_cursor_usage, now, cursor_cache_sub, cfg, force_refresh)
@@ -4167,7 +4301,7 @@ def main():
     if copilot_cache_sub.get("copilot_official_usage_v1") is not None:
         cache["copilot_official_usage_v1"] = copilot_cache_sub["copilot_official_usage_v1"]
 
-    claude_item = collect_claude(now, aos, cache, cfg, force_probe=force_refresh, official_override=claude_off, skip_probe=skip_claude_probe, sub_off=claude_sub_off)
+    claude_item = collect_claude(now, aos, cache, cfg, force_probe=force_refresh, official_override=claude_off, skip_probe=skip_claude_probe)
     items = [
         claude_item,
         collect_codex(now, cache, cfg, force_plan=force_refresh, official_override=codex_off),
@@ -4180,7 +4314,7 @@ def main():
 
     gem_dir = os.path.join(HOME, ".gemini")
     present = {
-        "claude": os.path.isdir(os.path.join(HOME, ".claude")) and not bool(claude_item.get("sub_ended")),
+        "claude": os.path.isdir(os.path.join(HOME, ".claude")),
         "codex": os.path.isdir(os.path.join(HOME, ".codex")),
         "gemini": bool(glob.glob(os.path.join(gem_dir, "antigravity*", "brain")))
         or bool(glob.glob(os.path.join(HOME, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain")))
