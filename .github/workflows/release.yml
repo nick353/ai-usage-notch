@@ -32,36 +32,38 @@ jobs:
           fi
 
       - name: Import Apple Developer ID certificate (optional)
-        if: ${{ secrets.APPLE_CERT_P12_BASE64 != '' && secrets.APPLE_CERT_PASSWORD != '' }}
         env:
           CERT_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
           CERT_PW: ${{ secrets.APPLE_CERT_PASSWORD }}
           KEYCHAIN_PW: ai-usage-notch-ci-keychain
         run: |
-          security create-keychain -p "$KEYCHAIN_PW" build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p "$KEYCHAIN_PW" build.keychain
-          echo "$CERT_B64" | base64 --decode > cert.p12
-          security import cert.p12 -k build.keychain -P "$CERT_PW" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" build.keychain
-          rm -f cert.p12
+          if [ -n "$CERT_B64" ] && [ -n "$CERT_PW" ]; then
+            security create-keychain -p "$KEYCHAIN_PW" build.keychain
+            security default-keychain -s build.keychain
+            security unlock-keychain -p "$KEYCHAIN_PW" build.keychain
+            echo "$CERT_B64" | base64 --decode > cert.p12
+            security import cert.p12 -k build.keychain -P "$CERT_PW" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" build.keychain
+            rm -f cert.p12
+          fi
 
       - name: Configure Apple notarytool profile (optional)
-        if: ${{ secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          xcrun notarytool store-credentials "ci-notary" \
-            --apple-id "$APPLE_ID" \
-            --team-id "$APPLE_TEAM_ID" \
-            --password "$APPLE_APP_PASSWORD"
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+            xcrun notarytool store-credentials "ci-notary" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD"
+            echo "NOTARY_PROFILE=ci-notary" >> "$GITHUB_ENV"
+          fi
 
       - name: Build Universal App & DMG
         env:
           DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
-          NOTARY_PROFILE: ${{ secrets.APPLE_ID != '' && 'ci-notary' || '' }}
         run: |
           bash scripts/build-app.sh "${{ steps.ver.outputs.version }}"
 
