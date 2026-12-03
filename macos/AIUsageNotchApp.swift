@@ -174,16 +174,16 @@ final class TooltipPanel: NSPanel {
         let f2 = NSFont.systemFont(ofSize: 10.5, weight: .regular)
         let w1 = (tip1 as NSString).size(withAttributes: [.font: f1]).width
         let w2 = (tip2 as NSString).size(withAttributes: [.font: f2]).width
-        let w = min(max(ceil(max(w1, w2)) + 24, 150), 380)
+        let w = min(max(ceil(max(w1, w2)) + 36, 150), 480)
         let h: CGFloat = tip2.isEmpty ? 30 : 48
 
         contentView?.frame = NSRect(x: 0, y: 0, width: w, height: h)
         if tip2.isEmpty {
-            label1.frame = NSRect(x: 12, y: 7, width: w - 24, height: 16)
+            label1.frame = NSRect(x: 12, y: 7, width: w - 20, height: 16)
             label2.isHidden = true
         } else {
-            label1.frame = NSRect(x: 12, y: 24, width: w - 24, height: 16)
-            label2.frame = NSRect(x: 12, y: 8, width: w - 24, height: 14)
+            label1.frame = NSRect(x: 12, y: 24, width: w - 20, height: 16)
+            label2.frame = NSRect(x: 12, y: 8, width: w - 20, height: 14)
             label2.isHidden = false
         }
 
