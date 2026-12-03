@@ -514,6 +514,26 @@ class TestCollectFixes(unittest.TestCase):
         self.assertIn("Codex 40%", line)
         self.assertNotIn("Cursor", line)
 
+    def test_last_payload_cache_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_cache = collect.CACHE_PATH
+            try:
+                collect.CACHE_PATH = os.path.join(td, "file-cache.json")
+                sample = {
+                    "updated_at": 1796117000,
+                    "recommended_slot": "week",
+                    "items": [
+                        {"id": "claude", "label": "Claude", "present": True, "active": False, "views": [{"slot": "week", "percent": 88, "center": "88%"}]}
+                    ],
+                }
+                collect._save_last_payload(sample)
+                loaded = collect._load_last_payload()
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded["items"][0]["id"], "claude")
+                self.assertEqual(collect.format_statusline(loaded), "Claude 88%")
+            finally:
+                collect.CACHE_PATH = orig_cache
+
 
 if __name__ == "__main__":
     unittest.main()

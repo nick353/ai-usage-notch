@@ -43,7 +43,7 @@ brew install --cask nick353/tap/ai-usage-notch
 ```
 
 **または `.dmg` をダウンロード：**
-1. [GitHub Releases](https://github.com/nick353/ai-usage-notch/releases/latest) から **`AI-Usage-Notch-1.1.0-universal.dmg`** をダウンロード。
+1. [GitHub Releases](https://github.com/nick353/ai-usage-notch/releases/latest) から **`AI-Usage-Notch-1.2.0-universal.dmg`** をダウンロード。
 2. **AI Usage Notch.app** を **Applications** フォルダへドラッグして起動。
 3. MacBook では上部ノッチ下、外部ディスプレイでは画面の**右端**へマウスを寄せると開きます。
 

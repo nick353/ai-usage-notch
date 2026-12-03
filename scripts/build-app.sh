@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.2.0}"
 APP_NAME="AI Usage Notch"
 BIN_NAME="AIUsageNotch"
 BUNDLE_ID="com.nick353.ai-usage-notch"

@@ -551,6 +551,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var animTimer: Timer?
     private var pollTimer: Timer?
     private var mouseTimer: Timer?
+    private var pulsePollTimer: Timer?
+    private var mouseTimerFast = false
+    private var pinnedScreenID: CGDirectDisplayID?
 
     private let configDir: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".config/ai-usage-notch", isDirectory: true)
@@ -568,7 +571,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
         refreshUsage(forcePlan: false)
-        checkForUpdates(silent: true)
     }
 
     @objc private func screenParamsChanged() {
@@ -682,8 +684,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func displayID(for screen: NSScreen) -> CGDirectDisplayID? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
     private func activeScreen() -> NSScreen {
-        NSScreen.main ?? NSScreen.screens.first!
+        if let pid = pinnedScreenID,
+           let matched = NSScreen.screens.first(where: { displayID(for: $0) == pid }) {
+            return matched
+        }
+        if let primary = NSScreen.screens.first {
+            pinnedScreenID = displayID(for: primary)
+            return primary
+        }
+        return NSScreen.main!
+    }
+
+    private func screenContaining(_ pt: NSPoint) -> NSScreen {
+        NSScreen.screens.first(where: { $0.frame.contains(pt) }) ?? activeScreen()
+    }
+
+    private func hasAdjacentScreen(on side: String, of screen: NSScreen) -> Bool {
+        let f = screen.frame
+        for other in NSScreen.screens where other !== screen {
+            let of = other.frame
+            let verticalOverlap = min(f.maxY, of.maxY) - max(f.minY, of.minY) > 40
+            if !verticalOverlap { continue }
+            if side == "right" && abs(of.minX - f.maxX) <= 4 { return true }
+            if side == "left" && abs(of.maxX - f.minX) <= 4 { return true }
+        }
+        return false
+    }
+
+    private func readRefreshIntervalSec() -> TimeInterval {
+        if let data = try? Data(contentsOf: configFile),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let sec = obj["refresh_sec"] as? NSNumber {
+            return min(3600.0, max(30.0, sec.doubleValue))
+        }
+        return 120.0
     }
 
     private func effectivePlacement() -> String {
@@ -744,38 +783,160 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupTimers() {
-        mouseTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        scheduleMouseTimer(fast: false)
+        schedulePollTimer()
+        pulsePollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            self?.refreshActivePulseOnly()
+        }
+        pulsePollTimer?.tolerance = 1.0
+    }
+
+    private func schedulePollTimer() {
+        pollTimer?.invalidate()
+        let interval = readRefreshIntervalSec()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.refreshUsage(forcePlan: false)
+        }
+        pollTimer?.tolerance = min(10.0, interval * 0.1)
+    }
+
+    private func scheduleMouseTimer(fast: Bool) {
+        if mouseTimer != nil && mouseTimerFast == fast { return }
+        mouseTimer?.invalidate()
+        mouseTimerFast = fast
+        let interval: TimeInterval = fast ? (1.0 / 30.0) : 0.10
+        mouseTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.tickMouse()
         }
+        mouseTimer?.tolerance = fast ? 0.005 : 0.03
+    }
+
+    private func ensureAnimTimerRunning() {
+        if animTimer != nil { return }
         animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             self?.tickAnim()
         }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 120.0, repeats: true) { [weak self] _ in
-            self?.refreshUsage(forcePlan: false)
+    }
+
+    private func hasRecentFile(in root: URL, maxDepth: Int, suffix: String, cutoff: Date) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path) else { return false }
+        var queue: [(URL, Int)] = [(root, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 400 {
+            let (dir, depth) = queue.removeFirst()
+            guard let urls = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                options: [.skipsPackageDescendants]
+            ) else { continue }
+            for u in urls {
+                visited += 1
+                if visited >= 400 { break }
+                let vals = try? u.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+                if vals?.isDirectory == true {
+                    if depth < maxDepth {
+                        queue.append((u, depth + 1))
+                    }
+                } else if u.lastPathComponent.hasSuffix(suffix),
+                          let mdate = vals?.contentModificationDate,
+                          mdate >= cutoff {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func refreshActivePulseOnly() {
+        guard !allItems.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let cutoff = Date().addingTimeInterval(-90)
+            let claudeActive = self?.hasRecentFile(in: home.appendingPathComponent(".claude/projects"), maxDepth: 2, suffix: ".jsonl", cutoff: cutoff) ?? false
+            let codexActive = self?.hasRecentFile(in: home.appendingPathComponent(".codex/sessions"), maxDepth: 4, suffix: ".jsonl", cutoff: cutoff) ?? false
+            let geminiActive = (self?.hasRecentFile(in: home.appendingPathComponent(".gemini/tmp"), maxDepth: 3, suffix: ".json", cutoff: cutoff) ?? false)
+                || (self?.hasRecentFile(in: home.appendingPathComponent(".gemini"), maxDepth: 4, suffix: "transcript.jsonl", cutoff: cutoff) ?? false)
+            let map: [String: Bool] = ["claude": claudeActive, "codex": codexActive, "gemini": geminiActive]
+
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                var changed = false
+                let updated: [UsageItemData] = self.allItems.map { item in
+                    guard let live = map[item.id] else { return item }
+                    if (item.active ?? false) != live {
+                        changed = true
+                        return UsageItemData(
+                            id: item.id,
+                            label: item.label,
+                            plan_label: item.plan_label,
+                            present: item.present,
+                            sub_ended: item.sub_ended,
+                            custom: item.custom,
+                            active: live,
+                            active_sessions: live ? max(1, item.active_sessions ?? 1) : 0,
+                            views: item.views
+                        )
+                    }
+                    return item
+                }
+                if changed {
+                    self.allItems = updated
+                    self.applyVisibility()
+                    if self.notchView.items.contains(where: { $0.active == true }) {
+                        self.ensureAnimTimerRunning()
+                    }
+                }
+            }
         }
     }
 
     private func tickMouse() {
         let m = NSEvent.mouseLocation
         let pf = panel.frame
+        let scr = activeScreen()
         let placement = notchView.side
         let rest = restExtent(for: placement)
         let open = openExtent(for: placement)
+        let isExpanded = currentW > rest + 2
 
         let edgeHotRect: NSRect
         if placement == "top" {
-            let hotH = max(currentW + 12, 18)
-            edgeHotRect = NSRect(x: pf.minX, y: pf.maxY - hotH, width: pf.width, height: hotH + 20)
-        } else if placement == "left" {
-            edgeHotRect = NSRect(x: pf.minX - 2, y: pf.minY, width: max(currentW + 10, 16), height: pf.height)
+            if isExpanded {
+                let hotH = currentW + 12
+                edgeHotRect = NSRect(x: pf.minX, y: pf.maxY - hotH, width: pf.width, height: hotH + max(24, scr.safeAreaInsets.top + 4))
+            } else if scr.safeAreaInsets.top > 0 {
+                // Only trigger inside the physical MacBook notch / menu bar center so browser tabs below don't accidentally open it
+                let notchW: CGFloat = min(pf.width, 220)
+                edgeHotRect = NSRect(
+                    x: scr.frame.midX - notchW / 2,
+                    y: scr.frame.maxY - scr.safeAreaInsets.top - 2,
+                    width: notchW,
+                    height: scr.safeAreaInsets.top + 4
+                )
+            } else {
+                let hotH: CGFloat = 14
+                edgeHotRect = NSRect(x: pf.minX, y: pf.maxY - hotH, width: pf.width, height: hotH + 6)
+            }
         } else {
-            edgeHotRect = NSRect(x: pf.maxX - max(currentW + 10, 16), y: pf.minY, width: max(currentW + 10, 16) + 2, height: pf.height)
+            let sharedEdge = hasAdjacentScreen(on: placement, of: scr)
+            let restHotW: CGFloat = sharedEdge ? 6 : 16
+            let hotW = isExpanded ? (currentW + 10) : restHotW
+            if placement == "left" {
+                edgeHotRect = NSRect(x: pf.minX - 2, y: pf.minY, width: hotW, height: pf.height)
+            } else {
+                edgeHotRect = NSRect(x: pf.maxX - hotW, y: pf.minY, width: hotW + 2, height: pf.height)
+            }
         }
 
         let inside = edgeHotRect.contains(m)
         if inside {
             closeDeadline = nil
-            targetW = open
+            if targetW != open {
+                targetW = open
+                ensureAnimTimerRunning()
+            }
+            scheduleMouseTimer(fast: true)
             if currentW > open * 0.75 {
                 let winPt = panel.convertPoint(fromScreen: m)
                 let local = notchView.convert(winPt, from: nil)
@@ -798,22 +959,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } else if let dl = closeDeadline, Date() >= dl {
                     targetW = rest
                     closeDeadline = nil
+                    ensureAnimTimerRunning()
                 }
+            } else if currentW <= rest + 0.5 {
+                scheduleMouseTimer(fast: false)
             }
         }
     }
 
     private func tickAnim() {
         var dirty = false
+        var keepRunning = false
         if notchView.items.contains(where: { $0.active == true }) {
             notchView.pulsePhase += 0.08
             dirty = true
+            keepRunning = true
         }
         let diff = targetW - currentW
         if abs(diff) >= 0.25 {
             currentW += diff * 0.24
             notchView.currentW = currentW
             dirty = true
+            keepRunning = true
         } else if currentW != targetW {
             currentW = targetW
             notchView.currentW = currentW
@@ -821,6 +988,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if dirty {
             notchView.needsDisplay = true
+        }
+        if !keepRunning {
+            animTimer?.invalidate()
+            animTimer = nil
         }
     }
 
@@ -879,16 +1050,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleDrag(to screenPt: NSPoint) {
         tooltip.orderOut(nil)
-        let sf = activeScreen().visibleFrame
+        if notchView.side == "top" { return }
+        let scr = screenContaining(screenPt)
+        pinnedScreenID = displayID(for: scr)
+        let sf = scr.visibleFrame
         let yFrac = 1.0 - ((screenPt.y - sf.minY) / max(1, sf.height))
         prefs.yFrac = yFrac
         repositionPanel()
     }
 
     private func handleDragEnd(at screenPt: NSPoint) {
-        let full = activeScreen().frame
-        prefs.side = (screenPt.x < full.midX) ? "left" : "right"
+        let scr = screenContaining(screenPt)
+        pinnedScreenID = displayID(for: scr)
+        let full = scr.frame
+        if notchView.side == "top" {
+            let relX = (screenPt.x - full.minX) / max(1, full.width)
+            if relX < 0.25 {
+                prefs.dockMode = "left"
+                prefs.side = "left"
+            } else if relX > 0.75 {
+                prefs.dockMode = "right"
+                prefs.side = "right"
+            }
+            repositionPanel()
+            return
+        }
+        let newSide = (screenPt.x < full.midX) ? "left" : "right"
+        prefs.side = newSide
+        if prefs.dockMode == "left" || prefs.dockMode == "right" {
+            prefs.dockMode = newSide
+        }
         repositionPanel()
+    }
+
+    private func notify(title: String, body: String) {
+        let safeT = title.replacingOccurrences(of: "\"", with: "\\\"")
+        let safeB = body.replacingOccurrences(of: "\"", with: "\\\"")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", "display notification \"\(safeB)\" with title \"\(safeT)\""]
+        try? proc.run()
     }
 
     // MARK: - Context Menu
@@ -1028,21 +1229,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func copyStatuslineCommand() {
+        let py = findPython() ?? "python3"
         let script = collectorScriptPath() ?? "/Applications/AI Usage Notch.app/Contents/Resources/scripts/collect.py"
-        let cmd = "python3 \"\(script)\" --statusline"
+        let cmd = "\"\(py)\" \"\(script)\" --statusline"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
+        notify(title: L("CLI コマンドをコピーしました", "CLI statusline command copied"), body: L("tmux / Starship / Claude Code に貼り付けてください", "Paste into tmux, Starship, or Claude Code statusLine"))
     }
 
     @objc private func toggleLaunchAtLogin() {
         do {
             if SMAppService.mainApp.status == .enabled {
                 try SMAppService.mainApp.unregister()
+                notify(title: L("自動起動をオフにしました", "Launch at Login disabled"), body: "AI Usage Notch")
             } else {
                 try SMAppService.mainApp.register()
+                notify(title: L("ログイン時の自動起動をオンにしました", "Launch at Login enabled"), body: "AI Usage Notch")
             }
         } catch {
-            // Ignore when running outside /Applications during dev
+            notify(title: L("自動起動の切替に失敗しました", "Could not update Launch at Login"), body: error.localizedDescription)
         }
     }
 
@@ -1143,13 +1348,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Python Collector Runner
 
-    private func findPython() -> String {
-        for cand in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
+    private func findPython() -> String? {
+        for cand in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"] {
             if FileManager.default.isExecutableFile(atPath: cand) {
                 return cand
             }
         }
-        return "/usr/bin/python3"
+        // Only use /usr/bin/python3 if Xcode Command Line Tools are installed (avoids macOS CLT install popup shim)
+        let cltPaths = ["/Library/Developer/CommandLineTools/usr/bin/python3", "/Applications/Xcode.app/Contents/Developer/usr/bin/python3"]
+        if cltPaths.contains(where: { FileManager.default.isExecutableFile(atPath: $0) }),
+           FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") {
+            return "/usr/bin/python3"
+        }
+        return nil
+    }
+
+    private func errorPlaceholderItem(title: String, tip1: String, tip2: String) -> UsageItemData {
+        UsageItemData(
+            id: "error",
+            label: title,
+            plan_label: nil,
+            present: true,
+            sub_ended: false,
+            custom: false,
+            active: false,
+            active_sessions: 0,
+            views: [UsageViewData(
+                key: "error",
+                slot: "week",
+                sub: L("要確認", "setup"),
+                mode: "percent",
+                percent: nil,
+                center: "!",
+                status: "warn",
+                tip1: tip1,
+                tip2: tip2,
+                stale: true
+            )]
+        )
     }
 
     private func collectorScriptPath() -> String? {
@@ -1164,11 +1400,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshUsage(forcePlan: Bool) {
         guard !isCollecting, let script = collectorScriptPath() else { return }
+        schedulePollTimer()
+        guard let py = findPython() else {
+            allItems = []
+            visibleItems = [errorPlaceholderItem(
+                title: "Python",
+                tip1: L("Python 3 が見つかりません", "Python 3 not found"),
+                tip2: L("brew install python または xcode-select --install で導入してください", "Run brew install python or xcode-select --install")
+            )]
+            notchView.items = visibleItems
+            repositionPanel()
+            return
+        }
         isCollecting = true
         notchView.loading = true
         notchView.needsDisplay = true
 
-        let py = findPython()
         let hidden = prefs.hiddenIds
         let cfgPath = configFile.path
 
@@ -1214,8 +1461,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.recommendedSlot = rec
                     }
                     self.applyVisibility()
+                    if self.notchView.items.contains(where: { $0.active == true }) {
+                        self.ensureAnimTimerRunning()
+                    }
                 } else {
-                    self.notchView.needsDisplay = true
+                    if self.allItems.isEmpty {
+                        self.visibleItems = [self.errorPlaceholderItem(
+                            title: L("エラー", "Error"),
+                            tip1: L("使用量の取得に失敗しました", "Could not read AI usage"),
+                            tip2: L("••• から「今すぐ更新」を試すか config.json を確認してください", "Try Refresh Now from ••• or check config.json")
+                        )]
+                        self.notchView.items = self.visibleItems
+                        self.repositionPanel()
+                    } else {
+                        self.notchView.needsDisplay = true
+                    }
                 }
             }
         }

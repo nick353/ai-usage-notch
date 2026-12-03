@@ -26,10 +26,10 @@
 
 | | AI Usage Notch | Menu-Bar Monitors (e.g. CodexBar) | Checking Web Dashboards |
 |---|---|---|---|
-| **Placement** | **Auto Top Notch (MacBook) + Side Edge (Monitor)** | Menu bar only | Browser tabs |
-| **Live Agent Pulse** | **Green pulse dot when Claude / Codex / Gemini is running** | Quota only | No |
+| **Placement** | **Auto Top Notch (MacBook, notch-safe hover) + Side Edge (Monitor)** | Menu bar only | Browser tabs |
+| **Live Agent Pulse** | **Real-time 5s green pulse dot when Claude / Codex / Gemini is running** | Quota only | No |
 | **Burn-Rate ETA** | **Warns when pace will exhaust 5h / weekly cap early** | Basic % | No |
-| **CLI Statusline** | **`collect.py --statusline` for tmux / Starship / Claude Code** | Varies | No |
+| **CLI Statusline** | **Instant cached `collect.py --statusline` (<100ms) for tmux / Starship / Claude Code** | Varies | No |
 | **Supported AIs** | **Claude, Codex, Gemini (CLI & Antigravity), Cursor, Copilot, OpenCode + Custom** | Varies | One tab per provider |
 | **Time windows** | 1-click sync switch (**5h → Weekly → Monthly / Credits / Extra**) | Per-app popovers | Manual navigation |
 | **Custom metrics** | Built-in shell command rings (OpenRouter, API balance, etc.) | Usually fixed | N/A |
@@ -54,18 +54,20 @@ brew install --cask nick353/tap/ai-usage-notch
 ```
 
 **Or download the `.dmg`:**
-1. Grab **`AI-Usage-Notch-1.1.0-universal.dmg`** from [GitHub Releases](https://github.com/nick353/ai-usage-notch/releases/latest).
+1. Grab **`AI-Usage-Notch-1.2.0-universal.dmg`** from [GitHub Releases](https://github.com/nick353/ai-usage-notch/releases/latest).
 2. Drag **AI Usage Notch.app** into **Applications** and launch it.
-3. On a MacBook with a camera notch, hover beneath the top notch; on an external display, hover the right screen edge. (Switch **Placement → Auto / Top Notch / Right / Left** anytime, and toggle **Launch at Login** from the menu.)
+3. On a MacBook with a camera notch, hover the physical camera notch; on an external display, hover the right screen edge. (Switch **Placement → Auto / Top Notch / Right / Left** anytime, and toggle **Launch at Login** from the menu.)
 
-### Bonus: CLI Statusline (`tmux` / Starship / Claude Code `statusLine`)
+> **Requirements & Privacy:** The collector script uses Python 3 (standard library only, Homebrew or Xcode CLT). Update checks are manual-only (**Check for Updates...**). If you prefer never to read macOS Keychain for Claude OAuth, set `"claude_oauth": false` in `~/.config/ai-usage-notch/config.json` — local JSONL logs still work automatically.
+
+### Bonus: Instant CLI Statusline (`tmux` / Starship / Claude Code `statusLine`)
 
 ```bash
 python3 "/Applications/AI Usage Notch.app/Contents/Resources/scripts/collect.py" --statusline
-# Example: ● Claude 68% · Codex 84% · ● Gemini 32%
+# Example (<100ms cached, auto background refresh): ● Claude 68% · Codex 84% · ● Gemini 32%
 ```
 
-> **Note on unsigned open-source macOS apps:** On first launch, if macOS says the app cannot be verified, run `xattr -cr "/Applications/AI Usage Notch.app"` once (or Right-click → Open).
+> **Note on unsigned open-source macOS apps:** Homebrew removes quarantine automatically. If you download the `.dmg` directly on macOS 15 Sequoia+, run `xattr -cr "/Applications/AI Usage Notch.app"` once (or allow it in **System Settings → Privacy & Security**).
 
 ### Option 2: Hammerspoon Script (Power Users)
 

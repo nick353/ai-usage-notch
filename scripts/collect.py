@@ -5,12 +5,60 @@
 Claude Code のログイン情報で Anthropic の使用量の窓口に聞く（config.json の claude_oauth: false で止められる）。
 ログイン情報は Anthropic にだけ渡し、保存も表示もしない。"""
 
+import json
+import os
+import sys
+import time
+
+# Fast-path for --statusline before importing heavy stdlib modules (urllib/ssl/sqlite3/etc.)
+if __name__ == "__main__" and "--statusline" in sys.argv and "--fresh" not in sys.argv and "--refresh-plan" not in sys.argv:
+    _home = os.path.expanduser("~")
+    _lp = os.path.join(_home, ".cache", "ai-usage-notch", "last-payload.json")
+    try:
+        with open(_lp, encoding="utf-8") as _f:
+            _payload = json.load(_f)
+        if isinstance(_payload, dict) and isinstance(_payload.get("items"), list):
+            _slot = None
+            for _i, _a in enumerate(sys.argv[1:]):
+                if _a == "--slot" and _i + 2 < len(sys.argv):
+                    _slot = sys.argv[_i + 2]
+                elif _a.startswith("--slot="):
+                    _slot = _a.split("=", 1)[1]
+            _target = _slot or _payload.get("recommended_slot") or "week"
+            _parts = []
+            for _it in _payload.get("items") or []:
+                if not _it.get("present"):
+                    continue
+                _views = _it.get("views") or []
+                _chosen = next((_v for _v in _views if (_v.get("slot") or _v.get("key")) == _target), None)
+                if _chosen is None and _views:
+                    _chosen = _views[0]
+                if not _chosen:
+                    continue
+                _val = _chosen.get("center") or "--"
+                if _val in ("--", "—") and _chosen.get("percent") is None:
+                    continue
+                _pulse = "● " if _it.get("active") else ""
+                _parts.append(f"{_pulse}{_it.get('label', _it.get('id'))} {_val}")
+            _age = time.time() - float(_payload.get("updated_at") or 0)
+            if _age >= 120 and "--no-bg" not in sys.argv:
+                import subprocess as _sp
+                _sp.Popen(
+                    [sys.executable, os.path.abspath(__file__), "--bg-refresh"],
+                    stdin=_sp.DEVNULL,
+                    stdout=_sp.DEVNULL,
+                    stderr=_sp.DEVNULL,
+                    start_new_session=True,
+                )
+            sys.stdout.write((" · ".join(_parts) if _parts else "AI Usage: --") + "\n")
+            sys.exit(0)
+    except Exception:
+        pass
+
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import glob
 import hashlib
-import json
-import os
 import re
 import select
 import shutil
@@ -36,8 +84,6 @@ except Exception:
     ZoneInfo = None
 import urllib.parse
 import urllib.request
-import sys
-import time
 from datetime import datetime, timedelta, timezone
 
 HOME = os.path.expanduser("~")
@@ -54,6 +100,8 @@ def _detect_lang():
     v = os.environ.get("AIUSAGE_LANG")
     if v:
         return "ja" if v.startswith("ja") else "en"
+    if "--statusline" in sys.argv and "--fresh" not in sys.argv and "--refresh-plan" not in sys.argv:
+        return "ja" if (os.environ.get("LANG") or "").lower().startswith("ja") else "en"
     try:
         out = subprocess.run(["/usr/bin/defaults", "read", "-g", "AppleLanguages"],
                              capture_output=True, text=True, timeout=3).stdout
@@ -3897,6 +3945,7 @@ def detect_active_agents(now, window_sec=90):
         [
             os.path.join(HOME, ".gemini", "tmp", "*", "chats", "session-*.json"),
             os.path.join(HOME, ".gemini", "antigravity*", "brain", "*", ".system_generated", "logs", "transcript.jsonl"),
+            os.path.join(HOME, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain", "*", ".system_generated", "logs", "transcript.jsonl"),
         ],
         cutoff,
     )
@@ -3928,10 +3977,71 @@ def format_statusline(payload, slot=None):
     return " · ".join(parts) if parts else "AI Usage: --"
 
 
+def _last_payload_path():
+    return os.path.join(os.path.dirname(CACHE_PATH), "last-payload.json")
+
+
+def _load_last_payload():
+    path = _last_payload_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_last_payload(payload):
+    path = _last_payload_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _spawn_background_refresh():
+    try:
+        cmd = [sys.executable, os.path.abspath(__file__), "--bg-refresh"]
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def _parse_slot_arg(argv):
+    for i, a in enumerate(argv):
+        if a == "--slot" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--slot="):
+            return a.split("=", 1)[1]
+    return None
+
+
 def main():
     now = time.time()
     cfg = load_config()
-    force_refresh = "--refresh-plan" in sys.argv
+    force_refresh = "--refresh-plan" in sys.argv or "--fresh" in sys.argv
+    is_statusline = "--statusline" in sys.argv
+    if is_statusline and not force_refresh:
+        cached_payload = _load_last_payload()
+        if cached_payload is not None:
+            refresh_sec = max(30, int(cfg.get("refresh_sec") or 120))
+            age = now - float(cached_payload.get("updated_at") or 0)
+            if age >= refresh_sec and "--no-bg" not in sys.argv:
+                _spawn_background_refresh()
+            sys.stdout.write(format_statusline(cached_payload, slot=_parse_slot_arg(sys.argv[1:])) + "\n")
+            return
     skip_ids = set() if force_refresh else _parse_skip_ids(sys.argv[1:])
     hide = set(cfg.get("hide") or [])
     if not force_refresh:
@@ -4114,14 +4224,11 @@ def main():
         "active_agents": {k: v for k, v in active_counts.items() if v > 0},
         "items": items,
     }
-    if "--statusline" in sys.argv:
-        sl_slot = None
-        for i, a in enumerate(sys.argv[1:]):
-            if a == "--slot" and i + 2 < len(sys.argv):
-                sl_slot = sys.argv[i + 2]
-            elif a.startswith("--slot="):
-                sl_slot = a.split("=", 1)[1]
-        sys.stdout.write(format_statusline(out, slot=sl_slot) + "\n")
+    _save_last_payload(out)
+    if "--bg-refresh" in sys.argv:
+        return
+    if is_statusline:
+        sys.stdout.write(format_statusline(out, slot=_parse_slot_arg(sys.argv[1:])) + "\n")
         return
     json.dump(out, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
