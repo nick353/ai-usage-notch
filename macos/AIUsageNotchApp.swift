@@ -1,0 +1,964 @@
+import AppKit
+import Foundation
+
+// MARK: - Data Models
+
+struct UsageViewData: Decodable {
+    let key: String
+    let slot: String?
+    let sub: String?
+    let mode: String?
+    let percent: Int?
+    let center: String?
+    let status: String?
+    let tip1: String?
+    let tip2: String?
+    let stale: Bool?
+}
+
+struct UsageItemData: Decodable {
+    let id: String
+    let label: String
+    let plan_label: String?
+    let present: Bool?
+    let sub_ended: Bool?
+    let custom: Bool?
+    let views: [UsageViewData]
+}
+
+struct UsagePayload: Decodable {
+    let updated_at: Int?
+    let updated_str: String?
+    let recommended_slot: String?
+    let items: [UsageItemData]
+}
+
+// MARK: - Preferences & Localization
+
+final class AppPrefs {
+    private let d = UserDefaults.standard
+
+    var side: String {
+        get { d.string(forKey: "notch.side") == "left" ? "left" : "right" }
+        set { d.set(newValue == "left" ? "left" : "right", forKey: "notch.side") }
+    }
+
+    var yFrac: CGFloat {
+        get {
+            let v = d.double(forKey: "notch.yfrac")
+            return v > 0.05 && v < 0.95 ? CGFloat(v) : 0.68
+        }
+        set { d.set(Double(min(max(newValue, 0.12), 0.88)), forKey: "notch.yfrac") }
+    }
+
+    var slot: String {
+        get {
+            let s = d.string(forKey: "notch.slot") ?? "week"
+            return ["5h", "week", "extra"].contains(s) ? s : "week"
+        }
+        set { d.set(newValue, forKey: "notch.slot") }
+    }
+
+    var userPinnedSlot: Bool {
+        get { d.bool(forKey: "notch.slotPinned") }
+        set { d.set(newValue, forKey: "notch.slotPinned") }
+    }
+
+    var hiddenIds: Set<String> {
+        get { Set(d.stringArray(forKey: "notch.hidden") ?? []) }
+        set { d.set(Array(newValue), forKey: "notch.hidden") }
+    }
+
+    var forceShownIds: Set<String> {
+        get { Set(d.stringArray(forKey: "notch.shown") ?? []) }
+        set { d.set(Array(newValue), forKey: "notch.shown") }
+    }
+
+    var showMenuBarIcon: Bool {
+        get { d.object(forKey: "notch.menuBarIcon") == nil ? true : d.bool(forKey: "notch.menuBarIcon") }
+        set { d.set(newValue, forKey: "notch.menuBarIcon") }
+    }
+}
+
+private let isJapanese: Bool = {
+    (Locale.preferredLanguages.first ?? "en").hasPrefix("ja")
+}()
+
+private func L(_ ja: String, _ en: String) -> String {
+    isJapanese ? ja : en
+}
+
+// MARK: - Colors
+
+private enum Palette {
+    static let bg = NSColor(calibratedRed: 0.04, green: 0.04, blue: 0.05, alpha: 0.98)
+    static let tipBg = NSColor(calibratedRed: 0.06, green: 0.06, blue: 0.08, alpha: 0.96)
+    static let tipBorder = NSColor(calibratedWhite: 1.0, alpha: 0.14)
+    static let dimRing = NSColor(calibratedWhite: 0.28, alpha: 1.0)
+    static let name = NSColor(calibratedWhite: 0.82, alpha: 1.0)
+    static let sub = NSColor(calibratedWhite: 0.52, alpha: 1.0)
+    static let white = NSColor(calibratedWhite: 0.95, alpha: 1.0)
+    static let gray = NSColor(calibratedWhite: 0.62, alpha: 1.0)
+    static let red = NSColor(calibratedRed: 0.96, green: 0.23, blue: 0.21, alpha: 1.0)
+    static let amber = NSColor(calibratedRed: 0.96, green: 0.68, blue: 0.20, alpha: 1.0)
+    static let green = NSColor(calibratedRed: 0.36, green: 0.80, blue: 0.45, alpha: 1.0)
+    static let blue = NSColor(calibratedRed: 0.38, green: 0.68, blue: 0.98, alpha: 1.0)
+
+    static func forStatus(_ st: String?) -> NSColor {
+        switch st {
+        case "danger": return red
+        case "warn": return amber
+        case "ok": return green
+        case "info": return blue
+        default: return gray
+        }
+    }
+}
+
+// MARK: - Tooltip Panel
+
+final class TooltipPanel: NSPanel {
+    private let label1 = NSTextField(labelWithString: "")
+    private let label2 = NSTextField(labelWithString: "")
+
+    init() {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 220, height: 48),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        ignoresMouseEvents = true
+        level = .statusBar
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 48))
+        box.wantsLayer = true
+        box.layer?.backgroundColor = Palette.tipBg.cgColor
+        box.layer?.cornerRadius = 10
+        box.layer?.borderColor = Palette.tipBorder.cgColor
+        box.layer?.borderWidth = 1
+
+        label1.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        label1.textColor = Palette.white
+        label1.lineBreakMode = .byTruncatingTail
+
+        label2.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        label2.textColor = Palette.gray
+        label2.lineBreakMode = .byTruncatingTail
+
+        box.addSubview(label1)
+        box.addSubview(label2)
+        contentView = box
+    }
+
+    func show(tip1: String, tip2: String, anchorRect: NSRect, side: String, screenFrame: NSRect) {
+        label1.stringValue = tip1
+        label2.stringValue = tip2
+
+        let f1 = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let f2 = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        let w1 = (tip1 as NSString).size(withAttributes: [.font: f1]).width
+        let w2 = (tip2 as NSString).size(withAttributes: [.font: f2]).width
+        let w = min(max(ceil(max(w1, w2)) + 24, 150), 380)
+        let h: CGFloat = tip2.isEmpty ? 30 : 48
+
+        contentView?.frame = NSRect(x: 0, y: 0, width: w, height: h)
+        if tip2.isEmpty {
+            label1.frame = NSRect(x: 12, y: 7, width: w - 24, height: 16)
+            label2.isHidden = true
+        } else {
+            label1.frame = NSRect(x: 12, y: 24, width: w - 24, height: 16)
+            label2.frame = NSRect(x: 12, y: 8, width: w - 24, height: 14)
+            label2.isHidden = false
+        }
+
+        let x: CGFloat
+        if side == "left" {
+            x = anchorRect.maxX + 8
+        } else {
+            x = anchorRect.minX - w - 8
+        }
+        var y = anchorRect.midY - h / 2
+        y = max(screenFrame.minY + 12, min(screenFrame.maxY - h - 12, y))
+        setFrame(NSRect(x: x, y: y, width: w, height: h), display: true)
+        orderFrontRegardless()
+    }
+}
+
+// MARK: - Notch Content View
+
+final class UsageNotchView: NSView {
+    static let openW: CGFloat = 60
+    static let restW: CGFloat = 6
+    static let fillet: CGFloat = 10
+    static let step: CGFloat = 62
+    static let gearH: CGFloat = 22
+
+    var side: String = "right"
+    var currentW: CGFloat = UsageNotchView.restW
+    var items: [UsageItemData] = []
+    var activeViewProvider: ((UsageItemData) -> UsageViewData)?
+    var hoveredIndex: Int? = nil
+    var loading: Bool = false
+
+    var onItemClick: ((Int, NSEvent.ModifierFlags) -> Void)?
+    var onGearClick: (() -> Void)?
+    var onHoverIndex: ((Int?) -> Void)?
+    var onDragDelta: ((NSPoint) -> Void)?
+    var onDragEnd: ((NSPoint) -> Void)?
+    var onRightClick: (() -> Void)?
+
+    private var mouseDownPoint: NSPoint?
+    private var dragging = false
+
+    override var isFlipped: Bool { true }
+
+    static func bodyHeight(for count: Int) -> CGFloat {
+        let n = max(1, count)
+        return 26 + step * CGFloat(n - 1) + 42 + gearH
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.clear(bounds)
+
+        let bodyH = UsageNotchView.bodyHeight(for: items.count)
+        let w = currentW
+        let rf = UsageNotchView.fillet
+        let r = min(rf, w / 2)
+        let R = min(15, max(1, w - r))
+        let top = rf - r
+        let k: CGFloat = 0.5523
+
+        let path = CGMutablePath()
+        let xOffset = (side == "right") ? (bounds.width - w) : 0
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            let mappedX = (side == "left") ? (w - x) : x
+            return CGPoint(x: xOffset + mappedX, y: y)
+        }
+
+        path.move(to: pt(w, top))
+        path.addCurve(to: pt(w - r, top + r), control1: pt(w, top + k * r), control2: pt(w - r + k * r, top + r))
+        path.addLine(to: pt(R, rf))
+        path.addCurve(to: pt(0, rf + R), control1: pt(R - k * R, rf), control2: pt(0, rf + R - k * R))
+        path.addLine(to: pt(0, rf + bodyH - R))
+        path.addCurve(to: pt(R, rf + bodyH), control1: pt(0, rf + bodyH - R + k * R), control2: pt(R - k * R, rf + bodyH))
+        path.addLine(to: pt(w - r, rf + bodyH))
+        path.addCurve(to: pt(w, rf + bodyH + r), control1: pt(w - r + k * r, rf + bodyH), control2: pt(w, rf + bodyH + r - k * r))
+        path.closeSubpath()
+
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.setFillColor(Palette.bg.cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        let alpha = max(0, min(1, (w - 20) / (UsageNotchView.openW - 24)))
+        if alpha <= 0.02 { return }
+
+        let cx = (side == "right") ? (bounds.width - w / 2) : (w / 2)
+
+        for (idx, item) in items.enumerated() {
+            let cy = rf + 28 + CGFloat(idx) * UsageNotchView.step
+            let view = activeViewProvider?(item) ?? UsageViewData(key: "none", slot: nil, sub: "", mode: "percent", percent: nil, center: "--", status: "none", tip1: item.label, tip2: "", stale: false)
+            let ringColor = Palette.forStatus(view.status).withAlphaComponent(alpha)
+
+            // Hover highlight
+            if hoveredIndex == idx {
+                let hr = NSRect(x: cx - 25, y: cy - 18, width: 50, height: 54)
+                let hp = NSBezierPath(roundedRect: hr, xRadius: 10, yRadius: 10)
+                NSColor(calibratedWhite: 1.0, alpha: 0.08 * alpha).setFill()
+                hp.fill()
+            }
+
+            // Track ring
+            let radius: CGFloat = 14.2
+            let bgRing = NSBezierPath()
+            bgRing.appendArc(withCenter: NSPoint(x: cx, y: cy), radius: radius, startAngle: 0, endAngle: 360)
+            bgRing.lineWidth = 2.4
+            Palette.dimRing.withAlphaComponent(alpha).setStroke()
+            bgRing.stroke()
+
+            // Value arc (starts at top -90 deg in flipped coords)
+            if let pct = view.percent, pct > 0 {
+                let frac = min(1.0, max(0.0, CGFloat(pct) / 100.0))
+                let arc = NSBezierPath()
+                arc.appendArc(
+                    withCenter: NSPoint(x: cx, y: cy),
+                    radius: radius,
+                    startAngle: -90,
+                    endAngle: -90 + 360 * frac,
+                    clockwise: false
+                )
+                arc.lineWidth = 2.5
+                arc.lineCapStyle = .round
+                ringColor.setStroke()
+                arc.stroke()
+            }
+
+            // Center text
+            let centerStr = view.center ?? "--"
+            let cFontSize: CGFloat = centerStr.count >= 4 ? 8.0 : 9.2
+            drawCentered(
+                centerStr,
+                cx: cx,
+                y: cy - cFontSize * 0.65,
+                font: NSFont.monospacedDigitSystemFont(ofSize: cFontSize, weight: .semibold),
+                color: Palette.white.withAlphaComponent(alpha)
+            )
+
+            // AI Name
+            drawCentered(
+                item.label,
+                cx: cx,
+                y: cy + 16,
+                font: NSFont.systemFont(ofSize: 8.5, weight: .medium),
+                color: Palette.name.withAlphaComponent(alpha)
+            )
+
+            // Sub label
+            let subColor = (view.stale == true ? Palette.amber : Palette.sub).withAlphaComponent(alpha)
+            drawCentered(
+                view.sub ?? "",
+                cx: cx,
+                y: cy + 26.5,
+                font: NSFont.systemFont(ofSize: 7.4, weight: .regular),
+                color: subColor
+            )
+        }
+
+        // Bottom "•••" button
+        let gearY = rf + bodyH - UsageNotchView.gearH + 4
+        let dots = loading ? "◦◦◦" : "•••"
+        drawCentered(
+            dots,
+            cx: cx,
+            y: gearY,
+            font: NSFont.systemFont(ofSize: 10, weight: .bold),
+            color: Palette.gray.withAlphaComponent(alpha * 0.85)
+        )
+    }
+
+    private func drawCentered(_ text: String, cx: CGFloat, y: CGFloat, font: NSFont, color: NSColor) {
+        let p = NSMutableParagraphStyle()
+        p.alignment = .center
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+            .paragraphStyle: p
+        ]
+        (text as NSString).draw(in: NSRect(x: cx - 29, y: y, width: 58, height: 14), withAttributes: attrs)
+    }
+
+    func itemIndex(at localPoint: NSPoint) -> Int? {
+        let rf = UsageNotchView.fillet
+        for idx in 0..<items.count {
+            let cy = rf + 28 + CGFloat(idx) * UsageNotchView.step
+            if localPoint.y >= cy - 18 && localPoint.y <= cy + 38 {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    func isGear(at localPoint: NSPoint) -> Bool {
+        let bodyH = UsageNotchView.bodyHeight(for: items.count)
+        let rf = UsageNotchView.fillet
+        return localPoint.y >= rf + bodyH - UsageNotchView.gearH - 2
+    }
+
+    func itemAnchorRectOnScreen(index: Int) -> NSRect? {
+        guard let win = window, index >= 0 && index < items.count else { return nil }
+        let rf = UsageNotchView.fillet
+        let cyFlipped = rf + 28 + CGFloat(index) * UsageNotchView.step
+        let localRect = NSRect(x: 0, y: cyFlipped - 16, width: bounds.width, height: 32)
+        let winRect = convert(localRect, to: nil)
+        return win.convertToScreen(winRect)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onRightClick?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            onRightClick?()
+            return
+        }
+        mouseDownPoint = NSEvent.mouseLocation
+        dragging = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = mouseDownPoint else { return }
+        let cur = NSEvent.mouseLocation
+        if !dragging && hypot(cur.x - start.x, cur.y - start.y) > 6 {
+            dragging = true
+        }
+        if dragging {
+            onDragDelta?(cur)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer {
+            mouseDownPoint = nil
+            dragging = false
+        }
+        if dragging {
+            onDragEnd?(NSEvent.mouseLocation)
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        if isGear(at: local) {
+            onGearClick?()
+        } else if let idx = itemIndex(at: local) {
+            onItemClick?(idx, event.modifierFlags)
+        }
+    }
+}
+
+// MARK: - App Controller
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let prefs = AppPrefs()
+    private var panel: NSPanel!
+    private var notchView: UsageNotchView!
+    private let tooltip = TooltipPanel()
+    private var statusItem: NSStatusItem?
+
+    private var allItems: [UsageItemData] = []
+    private var visibleItems: [UsageItemData] = []
+    private var viewOverrides: [String: Int] = [:]
+    private var recommendedSlot = "week"
+
+    private var targetW: CGFloat = UsageNotchView.restW
+    private var currentW: CGFloat = UsageNotchView.restW
+    private var closeDeadline: Date?
+    private var isCollecting = false
+    private var animTimer: Timer?
+    private var pollTimer: Timer?
+    private var mouseTimer: Timer?
+
+    private let configDir: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/ai-usage-notch", isDirectory: true)
+    private var configFile: URL { configDir.appendingPathComponent("config.json") }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        ensureConfigFile()
+        setupStatusItem()
+        setupPanel()
+        setupTimers()
+        refreshUsage(forcePlan: false)
+    }
+
+    private func ensureConfigFile() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: configFile.path) {
+            if let example = Bundle.main.path(forResource: "config.example", ofType: "json"),
+               let data = fm.contents(atPath: example) {
+                try? data.write(to: configFile)
+            } else {
+                let def = "{\n  \"refresh_sec\": 120,\n  \"claude_oauth\": true,\n  \"cursor_api\": true,\n  \"copilot_api\": true,\n  \"hide\": []\n}\n"
+                try? def.data(using: .utf8)?.write(to: configFile)
+            }
+        }
+    }
+
+    private func setupStatusItem() {
+        guard prefs.showMenuBarIcon else {
+            if let s = statusItem {
+                NSStatusBar.system.removeStatusItem(s)
+                statusItem = nil
+            }
+            return
+        }
+        if statusItem != nil { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let btn = item.button {
+            btn.image = NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "AI Usage Notch")
+                ?? NSImage(systemSymbolName: "circle.dashed", accessibilityDescription: "AI Usage Notch")
+            btn.image?.isTemplate = true
+            btn.action = #selector(statusItemClicked)
+            btn.target = self
+        }
+        statusItem = item
+    }
+
+    @objc private func statusItemClicked() {
+        guard let btn = statusItem?.button else { return }
+        let menu = buildMenu()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: btn.bounds.height + 4), in: btn)
+    }
+
+    private func setupPanel() {
+        notchView = UsageNotchView(frame: NSRect(x: 0, y: 0, width: UsageNotchView.openW, height: 220))
+        notchView.side = prefs.side
+        notchView.items = placeholderItems()
+        notchView.activeViewProvider = { [weak self] item in
+            self?.activeView(for: item) ?? item.views[0]
+        }
+        notchView.onItemClick = { [weak self] idx, mods in
+            self?.handleItemClick(index: idx, modifiers: mods)
+        }
+        notchView.onGearClick = { [weak self] in
+            self?.showContextMenu()
+        }
+        notchView.onRightClick = { [weak self] in
+            self?.showContextMenu()
+        }
+        notchView.onDragDelta = { [weak self] screenPt in
+            self?.handleDrag(to: screenPt)
+        }
+        notchView.onDragEnd = { [weak self] screenPt in
+            self?.handleDragEnd(at: screenPt)
+        }
+
+        panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: UsageNotchView.openW, height: 220),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.contentView = notchView
+        repositionPanel()
+        panel.orderFrontRegardless()
+    }
+
+    private func placeholderItems() -> [UsageItemData] {
+        let names = [("claude", "Claude"), ("codex", "Codex"), ("gemini", "Gemini")]
+        return names.map { id, label in
+            UsageItemData(
+                id: id,
+                label: label,
+                plan_label: nil,
+                present: true,
+                sub_ended: false,
+                custom: false,
+                views: [UsageViewData(
+                    key: "init",
+                    slot: "week",
+                    sub: L("読込中", "loading"),
+                    mode: "percent",
+                    percent: nil,
+                    center: "--",
+                    status: "none",
+                    tip1: "\(label)  " + L("読み込み中...", "loading..."),
+                    tip2: L("しばらくお待ちください", "One moment"),
+                    stale: false
+                )]
+            )
+        }
+    }
+
+    private func activeScreen() -> NSScreen {
+        NSScreen.main ?? NSScreen.screens.first!
+    }
+
+    private func repositionPanel() {
+        let sf = activeScreen().visibleFrame
+        let full = activeScreen().frame
+        let bodyH = UsageNotchView.bodyHeight(for: visibleItems.isEmpty ? notchView.items.count : visibleItems.count)
+        let totalH = bodyH + UsageNotchView.fillet * 2
+        let w = UsageNotchView.openW
+
+        let x = (prefs.side == "left") ? full.minX : (full.maxX - w)
+        var y = sf.minY + sf.height * (1.0 - prefs.yFrac) - totalH / 2
+        y = max(sf.minY + 8, min(sf.maxY - totalH - 8, y))
+
+        panel.setFrame(NSRect(x: x, y: y, width: w, height: totalH), display: true)
+        notchView.frame = NSRect(x: 0, y: 0, width: w, height: totalH)
+        notchView.side = prefs.side
+        notchView.needsDisplay = true
+    }
+
+    private func setupTimers() {
+        mouseTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            self?.tickMouse()
+        }
+        animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            self?.tickAnim()
+        }
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 120.0, repeats: true) { [weak self] _ in
+            self?.refreshUsage(forcePlan: false)
+        }
+    }
+
+    private func tickMouse() {
+        let m = NSEvent.mouseLocation
+        let pf = panel.frame
+        let edgeHotRect: NSRect
+        if prefs.side == "left" {
+            edgeHotRect = NSRect(x: pf.minX - 2, y: pf.minY, width: max(currentW + 10, 16), height: pf.height)
+        } else {
+            edgeHotRect = NSRect(x: pf.maxX - max(currentW + 10, 16), y: pf.minY, width: max(currentW + 10, 16) + 2, height: pf.height)
+        }
+
+        let inside = edgeHotRect.contains(m)
+        if inside {
+            closeDeadline = nil
+            targetW = UsageNotchView.openW
+            if currentW > UsageNotchView.openW * 0.75 {
+                let winPt = panel.convertPoint(fromScreen: m)
+                let local = notchView.convert(winPt, from: nil)
+                let idx = notchView.itemIndex(at: local)
+                if idx != notchView.hoveredIndex {
+                    notchView.hoveredIndex = idx
+                    notchView.needsDisplay = true
+                    updateTooltip(for: idx)
+                }
+            }
+        } else {
+            if notchView.hoveredIndex != nil {
+                notchView.hoveredIndex = nil
+                notchView.needsDisplay = true
+                tooltip.orderOut(nil)
+            }
+            if targetW > UsageNotchView.restW {
+                if closeDeadline == nil {
+                    closeDeadline = Date().addingTimeInterval(0.32)
+                } else if let dl = closeDeadline, Date() >= dl {
+                    targetW = UsageNotchView.restW
+                    closeDeadline = nil
+                }
+            }
+        }
+    }
+
+    private func tickAnim() {
+        let diff = targetW - currentW
+        if abs(diff) < 0.25 {
+            if currentW != targetW {
+                currentW = targetW
+                notchView.currentW = currentW
+                notchView.needsDisplay = true
+            }
+            return
+        }
+        currentW += diff * 0.24
+        notchView.currentW = currentW
+        notchView.needsDisplay = true
+    }
+
+    private func updateTooltip(for index: Int?) {
+        guard let idx = index, idx >= 0, idx < notchView.items.count,
+              let anchor = notchView.itemAnchorRectOnScreen(index: idx) else {
+            tooltip.orderOut(nil)
+            return
+        }
+        let item = notchView.items[idx]
+        let view = activeView(for: item)
+        tooltip.show(
+            tip1: view.tip1 ?? item.label,
+            tip2: view.tip2 ?? "",
+            anchorRect: anchor,
+            side: prefs.side,
+            screenFrame: activeScreen().visibleFrame
+        )
+    }
+
+    private func activeView(for item: UsageItemData) -> UsageViewData {
+        if item.views.isEmpty {
+            return UsageViewData(key: "none", slot: nil, sub: "", mode: "percent", percent: nil, center: "--", status: "none", tip1: item.label, tip2: "", stale: false)
+        }
+        if let ov = viewOverrides[item.id], ov >= 0, ov < item.views.count {
+            return item.views[ov]
+        }
+        let targetSlot = prefs.userPinnedSlot ? prefs.slot : recommendedSlot
+        if let hit = item.views.first(where: { ($0.slot ?? $0.key) == targetSlot }) {
+            return hit
+        }
+        return item.views[0]
+    }
+
+    private func handleItemClick(index: Int, modifiers: NSEvent.ModifierFlags) {
+        if modifiers.contains(.option) {
+            refreshUsage(forcePlan: true)
+            return
+        }
+        guard index >= 0 && index < notchView.items.count else { return }
+        let item = notchView.items[index]
+        if modifiers.contains(.shift) && item.views.count > 1 {
+            let cur = viewOverrides[item.id] ?? (item.views.firstIndex(where: { ($0.slot ?? $0.key) == prefs.slot }) ?? 0)
+            viewOverrides[item.id] = (cur + 1) % item.views.count
+        } else {
+            viewOverrides.removeAll()
+            let slots = ["5h", "week", "extra"]
+            let curSlot = prefs.userPinnedSlot ? prefs.slot : recommendedSlot
+            let nextIdx = ((slots.firstIndex(of: curSlot) ?? 0) + 1) % slots.count
+            prefs.slot = slots[nextIdx]
+            prefs.userPinnedSlot = true
+        }
+        notchView.needsDisplay = true
+        updateTooltip(for: index)
+    }
+
+    private func handleDrag(to screenPt: NSPoint) {
+        tooltip.orderOut(nil)
+        let sf = activeScreen().visibleFrame
+        let yFrac = 1.0 - ((screenPt.y - sf.minY) / max(1, sf.height))
+        prefs.yFrac = yFrac
+        repositionPanel()
+    }
+
+    private func handleDragEnd(at screenPt: NSPoint) {
+        let full = activeScreen().frame
+        prefs.side = (screenPt.x < full.midX) ? "left" : "right"
+        repositionPanel()
+    }
+
+    // MARK: - Context Menu
+
+    private func buildMenu() -> NSMenu {
+        let menu = NSMenu()
+        let titleItem = NSMenuItem(title: "AI Usage Notch", action: nil, keyEquivalent: "")
+        titleItem.isEnabled = false
+        menu.addItem(titleItem)
+        menu.addItem(.separator())
+
+        // Slot switcher
+        let slotHeader = NSMenuItem(title: L("時間軸", "Time Window"), action: nil, keyEquivalent: "")
+        slotHeader.isEnabled = false
+        menu.addItem(slotHeader)
+        let curSlot = prefs.userPinnedSlot ? prefs.slot : recommendedSlot
+        for (slotKey, label) in [("5h", L("5時間 / 本日", "5h / Today")), ("week", L("週間", "Weekly")), ("extra", L("月間 / クレジット / 別枠", "Monthly / Credits / Extra"))] {
+            let mi = NSMenuItem(title: "  " + label, action: #selector(selectSlot(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = slotKey
+            mi.state = (curSlot == slotKey) ? .on : .off
+            menu.addItem(mi)
+        }
+
+        menu.addItem(.separator())
+        let aiHeader = NSMenuItem(title: L("表示するAI", "Providers"), action: nil, keyEquivalent: "")
+        aiHeader.isEnabled = false
+        menu.addItem(aiHeader)
+        for item in allItems {
+            let suffix = (item.present == false) ? L(" (未検出)", " (not detected)") : ""
+            let mi = NSMenuItem(title: "  \(item.label)\(suffix)", action: #selector(toggleProvider(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = item.id
+            mi.state = isItemVisible(item) ? .on : .off
+            menu.addItem(mi)
+        }
+
+        menu.addItem(.separator())
+        let refreshItem = NSMenuItem(title: L("今すぐ更新（プラン再確認）", "Refresh Now (Re-check Plans)"), action: #selector(menuRefresh), keyEquivalent: "r")
+        refreshItem.target = self
+        menu.addItem(refreshItem)
+
+        let sideTitle = (prefs.side == "right") ? L("左端へ移動", "Dock to Left Edge") : L("右端へ移動", "Dock to Right Edge")
+        let sideItem = NSMenuItem(title: sideTitle, action: #selector(toggleSide), keyEquivalent: "")
+        sideItem.target = self
+        menu.addItem(sideItem)
+
+        let barItem = NSMenuItem(title: L("メニューバーアイコンを表示", "Show Menu Bar Icon"), action: #selector(toggleMenuBarIcon), keyEquivalent: "")
+        barItem.target = self
+        barItem.state = prefs.showMenuBarIcon ? .on : .off
+        menu.addItem(barItem)
+
+        let cfgItem = NSMenuItem(title: L("設定ファイルを開く (config.json)", "Open config.json"), action: #selector(openConfig), keyEquivalent: ",")
+        cfgItem.target = self
+        menu.addItem(cfgItem)
+
+        menu.addItem(.separator())
+        let quitItem = NSMenuItem(title: L("AI Usage Notch を終了", "Quit AI Usage Notch"), action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+        return menu
+    }
+
+    private func showContextMenu() {
+        tooltip.orderOut(nil)
+        let menu = buildMenu()
+        let pt = NSPoint(x: prefs.side == "left" ? notchView.bounds.width : 0, y: notchView.bounds.height - 20)
+        menu.popUp(positioning: nil, at: pt, in: notchView)
+    }
+
+    @objc private func selectSlot(_ sender: NSMenuItem) {
+        guard let slotKey = sender.representedObject as? String else { return }
+        viewOverrides.removeAll()
+        prefs.slot = slotKey
+        prefs.userPinnedSlot = true
+        notchView.needsDisplay = true
+    }
+
+    @objc private func toggleProvider(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        var hidden = prefs.hiddenIds
+        var shown = prefs.forceShownIds
+        if let item = allItems.first(where: { $0.id == id }), isItemVisible(item) {
+            hidden.insert(id)
+            shown.remove(id)
+        } else {
+            hidden.remove(id)
+            shown.insert(id)
+        }
+        prefs.hiddenIds = hidden
+        prefs.forceShownIds = shown
+        applyVisibility()
+        refreshUsage(forcePlan: false)
+    }
+
+    @objc private func menuRefresh() {
+        refreshUsage(forcePlan: true)
+    }
+
+    @objc private func toggleSide() {
+        prefs.side = (prefs.side == "right") ? "left" : "right"
+        repositionPanel()
+    }
+
+    @objc private func toggleMenuBarIcon() {
+        prefs.showMenuBarIcon.toggle()
+        setupStatusItem()
+    }
+
+    @objc private func openConfig() {
+        ensureConfigFile()
+        NSWorkspace.shared.open(configFile)
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+
+    private func isItemVisible(_ item: UsageItemData) -> Bool {
+        if prefs.hiddenIds.contains(item.id) { return false }
+        if prefs.forceShownIds.contains(item.id) { return true }
+        return item.present ?? true
+    }
+
+    private func applyVisibility() {
+        var list = allItems.filter { isItemVisible($0) }
+        if list.isEmpty {
+            list = [UsageItemData(
+                id: "none",
+                label: L("なし", "None"),
+                plan_label: nil,
+                present: true,
+                sub_ended: false,
+                custom: false,
+                views: [UsageViewData(
+                    key: "none",
+                    slot: "week",
+                    sub: "",
+                    mode: "percent",
+                    percent: nil,
+                    center: "--",
+                    status: "none",
+                    tip1: L("表示するAIがありません", "No AI providers enabled"),
+                    tip2: L("下の ••• から有効にしてください", "Enable providers from •••"),
+                    stale: false
+                )]
+            )]
+        }
+        visibleItems = list
+        notchView.items = list
+        repositionPanel()
+    }
+
+    // MARK: - Python Collector Runner
+
+    private func findPython() -> String {
+        for cand in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
+            if FileManager.default.isExecutableFile(atPath: cand) {
+                return cand
+            }
+        }
+        return "/usr/bin/python3"
+    }
+
+    private func collectorScriptPath() -> String? {
+        if let res = Bundle.main.resourcePath {
+            let bundled = (res as NSString).appendingPathComponent("scripts/collect.py")
+            if FileManager.default.fileExists(atPath: bundled) { return bundled }
+        }
+        let dev = (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent("scripts/collect.py")
+        if FileManager.default.fileExists(atPath: dev) { return dev }
+        return nil
+    }
+
+    private func refreshUsage(forcePlan: Bool) {
+        guard !isCollecting, let script = collectorScriptPath() else { return }
+        isCollecting = true
+        notchView.loading = true
+        notchView.needsDisplay = true
+
+        let py = findPython()
+        let hidden = prefs.hiddenIds
+        let cfgPath = configFile.path
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: py)
+            var args = [script, "--lang", isJapanese ? "ja" : "en"]
+            if forcePlan {
+                args.append("--refresh-plan")
+            } else if !hidden.isEmpty {
+                args.append("--skip")
+                args.append(hidden.sorted().joined(separator: ","))
+            }
+            proc.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            env["AIUSAGE_CONFIG_PATH"] = cfgPath
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+            proc.environment = env
+
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+
+            var decoded: UsagePayload?
+            do {
+                try proc.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 {
+                    decoded = try? JSONDecoder().decode(UsagePayload.self, from: data)
+                }
+            } catch {
+                decoded = nil
+            }
+
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isCollecting = false
+                self.notchView.loading = false
+                if let payload = decoded {
+                    self.allItems = payload.items
+                    if let rec = payload.recommended_slot, !self.prefs.userPinnedSlot {
+                        self.recommendedSlot = rec
+                    }
+                    self.applyVisibility()
+                } else {
+                    self.notchView.needsDisplay = true
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Main Entry
+
+@main
+struct AIUsageNotchEntry {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}

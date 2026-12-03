@@ -1,0 +1,32 @@
+name: Bug report
+description: Report a parsing issue, UI glitch, or provider detection problem
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install method
+      options:
+        - Standalone Mac App (.dmg / Homebrew)
+        - Hammerspoon script
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version & chip
+      placeholder: "e.g. macOS 15.4, Apple M3"
+    validations:
+      required: true
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: Describe the issue and which AI provider(s) are affected.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of ./doctor.sh or collect.py (redact any personal info)
+      render: shell

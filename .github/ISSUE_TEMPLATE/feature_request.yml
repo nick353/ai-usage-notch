@@ -1,0 +1,16 @@
+name: Feature request
+description: Request a new AI provider, plan preset, or notch enhancement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What would you like to see?
+      description: Describe the provider or workflow you want supported.
+    validations:
+      required: true
+  - type: textarea
+    id: data_source
+    attributes:
+      label: Where does the usage data live? (optional)
+      description: Local file path, CLI command, or official API endpoint if known.

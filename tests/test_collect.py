@@ -15,6 +15,27 @@ import collect  # noqa: E402
 
 
 class TestCollectFixes(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self._orig_home = collect.HOME
+        self._orig_cache = collect.CACHE_PATH
+        self._orig_lock = collect.CACHE_LOCK_PATH
+        self._orig_ext = os.environ.get("AIUSAGE_EXTERNAL_DIR")
+        collect.HOME = self._td.name
+        collect.CACHE_PATH = os.path.join(self._td.name, ".cache", "ai-usage-notch", "file-cache.json")
+        collect.CACHE_LOCK_PATH = os.path.join(self._td.name, ".cache", "ai-usage-notch", "file-cache.lock")
+        os.environ["AIUSAGE_EXTERNAL_DIR"] = os.path.join(self._td.name, ".config", "aos")
+
+    def tearDown(self):
+        collect.HOME = self._orig_home
+        collect.CACHE_PATH = self._orig_cache
+        collect.CACHE_LOCK_PATH = self._orig_lock
+        if self._orig_ext is None:
+            os.environ.pop("AIUSAGE_EXTERNAL_DIR", None)
+        else:
+            os.environ["AIUSAGE_EXTERNAL_DIR"] = self._orig_ext
+        self._td.cleanup()
+
     def test_codex_rpc_normalization_and_collect(self):
         rpc = {
             "limitId": "codex",
@@ -398,6 +419,64 @@ class TestCollectFixes(unittest.TestCase):
             self.assertEqual(res["plan_label"], "Google AI Ultra")
         finally:
             collect._probe_gemini_plan = orig_probe
+
+    def test_official_gemini_cli_sessions(self):
+        now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc).timestamp()
+        chats_dir = os.path.join(collect.HOME, ".gemini", "tmp", "proj1", "chats")
+        os.makedirs(chats_dir, exist_ok=True)
+        with open(os.path.join(chats_dir, "session-001.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "messages": [
+                    {"type": "user", "timestamp": "2026-12-01T10:00:00Z"},
+                    {"type": "gemini", "timestamp": "2026-12-01T10:01:00Z", "tokens": {"input": 1000, "output": 500, "cached": 200}},
+                    {"type": "gemini", "timestamp": "2026-12-01T11:30:00Z", "tokens": {"total": 2500}},
+                ]
+            }, f)
+        res = collect.collect_gemini(now, {"gemini_cli_daily_limit": 100}, cache={}, official_override=None, skip_probe=True)
+        self.assertEqual(res["plan"], "cli")
+        self.assertEqual(res["plan_label"], "Gemini CLI")
+        v5 = next(v for v in res["views"] if v["key"] == "5h")
+        self.assertEqual(v5["percent"], 98)
+        self.assertIn("2 / 100", v5["tip1"])
+
+    def test_cursor_quota_and_jwt_sub(self):
+        import base64
+        payload = base64.urlsafe_b64encode(json.dumps({"sub": "auth0|user_abc123"}).encode()).decode().rstrip("=")
+        self.assertEqual(collect._decode_jwt_sub(f"hdr.{payload}.sig"), "user_abc123")
+        now = 1796117000.0
+        api_data = {
+            "at": now,
+            "plan": "pro",
+            "raw": {
+                "gpt-4": {"numRequests": 125, "maxRequestUsage": 500},
+                "startOfMonth": "2026-11-15T00:00:00.000Z",
+            },
+        }
+        res = collect.collect_cursor(now, {}, cfg={}, api_override=api_data)
+        self.assertEqual(res["id"], "cursor")
+        self.assertEqual(res["plan_label"], "Pro")
+        vw = next(v for v in res["views"] if v["key"] == "week")
+        self.assertEqual(vw["percent"], 75)
+        self.assertIn("375 / 500", vw["tip1"])
+
+    def test_copilot_premium_quota(self):
+        now = 1796117000.0
+        api_data = {
+            "at": now,
+            "raw": {
+                "copilot_plan": "individual_pro",
+                "quota_reset_date": "2026-12-31T00:00:00Z",
+                "quota_snapshots": {
+                    "premium_interactions": {"percent_remaining": 62.4, "remaining": 187, "entitlement": 300, "unlimited": False},
+                    "chat": {"percent_remaining": 90.0, "unlimited": False},
+                },
+            },
+        }
+        res = collect.collect_copilot(now, {}, cfg={}, api_override=api_data)
+        self.assertEqual(res["id"], "copilot")
+        vw = next(v for v in res["views"] if v["key"] == "week")
+        self.assertEqual(vw["percent"], 62)
+        self.assertIn("187/300", vw["tip1"])
 
 
 if __name__ == "__main__":

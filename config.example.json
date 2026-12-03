@@ -2,9 +2,10 @@
   "refresh_sec": 120,
   "claude_oauth": true,
   "claude_oauth_interval_sec": 300,
+  "cursor_api": true,
+  "copilot_api": true,
   "hide": [],
   "gemini_plan": "auto",
-  "opencode_5h_usd": 7.0,
-  "opencode_week_usd": 17.5,
-  "opencode_month_usd": 35.0
+  "gemini_cli_daily_limit": 1000,
+  "opencode_plan": "go"
 }

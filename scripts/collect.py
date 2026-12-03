@@ -6,6 +6,7 @@ Claude Code のログイン情報で Anthropic の使用量の窓口に聞く（
 ログイン情報は Anthropic にだけ渡し、保存も表示もしない。"""
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import glob
 import hashlib
 import json
@@ -79,13 +80,26 @@ def usd_note(v):
 
 
 def load_config():
-    p = os.path.join(BASE, "config.json")
-    try:
-        with open(p, encoding="utf-8") as f:
-            c = json.load(f)
-            return c if isinstance(c, dict) else {}
-    except Exception:
-        return {}
+    candidates = [
+        os.environ.get("AIUSAGE_CONFIG_PATH"),
+        os.path.join(HOME, ".config", "ai-usage-notch", "config.json"),
+        os.path.join(BASE, "config.json"),
+    ]
+    for p in candidates:
+        if not p or not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as f:
+                c = json.load(f)
+                if isinstance(c, dict):
+                    return c
+        except Exception:
+            continue
+    return {}
+
+
+def _external_usage_dir():
+    return os.environ.get("AIUSAGE_EXTERNAL_DIR") or os.path.join(HOME, ".config", "aos")
 
 
 CACHE_LOCK_PATH = os.path.join(HOME, ".cache", "ai-usage-notch", "file-cache.lock")
@@ -334,9 +348,9 @@ def _aos_usage_paths(usage_path, now):
 
 
 def collect_aos_usage(now, cache=None, usage_path=None):
-    """~/.config/aos/claude-usage.jsonl（および archive 配下の recent/staged 退避ファイル）から
-    Claude 5h/24h/7d/30d と OpenCode Go 5h/7d/30d をファイル単位の増分キャッシュで高速集計する。"""
-    p = usage_path or os.path.join(HOME, ".config", "aos", "claude-usage.jsonl")
+    """Read optional local external usage log (~/.config/aos/claude-usage.jsonl if present)
+    and aggregate 5h/24h/7d/30d totals with per-file incremental caching."""
+    p = usage_path or os.path.join(_external_usage_dir(), "claude-usage.jsonl")
     empty = {
         "claude_5h_tok": 0, "claude_5h_usd": 0.0,
         "claude_24h_tok": 0, "claude_24h_usd": 0.0,
@@ -811,6 +825,7 @@ def _render_vt100(raw_text, rows=45, cols=120):
 
 def _find_claude_bin():
     for cand in (
+        os.environ.get("AIUSAGE_CLAUDE_BIN"),
         os.environ.get("AOS_CLAUDE_BIN"),
         os.path.join(HOME, ".local", "bin", "claude"),
         "/usr/local/bin/claude",
@@ -1146,11 +1161,12 @@ _UNSET = object()
 
 
 def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_override=_UNSET, skip_probe=False, sub_off=None):
-    week_path = os.path.join(HOME, ".config", "aos", "claude-week.json")
-    limit_path = os.path.join(HOME, ".config", "aos", "claude-limit.json")
-    hist_path = os.path.join(HOME, ".config", "aos", "claude-week-history.jsonl")
+    ext_dir = _external_usage_dir()
+    week_path = os.path.join(ext_dir, "claude-week.json")
+    limit_path = os.path.join(ext_dir, "claude-limit.json")
+    hist_path = os.path.join(ext_dir, "claude-week-history.jsonl")
     if sub_off is None:
-        sub_off = os.path.isfile(os.path.join(HOME, ".config", "aos", "claude-sub-off"))
+        sub_off = os.path.isfile(os.path.join(ext_dir, "claude-sub-off"))
 
     last_cl_ent = cache.get("claude_official_usage_v1") or {}
     # 解約手続き(claude-sub-off)後でも契約期間が残っていれば公式 /usage から残量が取れるためそのまま表示する。
@@ -1246,7 +1262,7 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
         plan_changed = bool(cli_plan and cache.get("claude_last_plan") and cli_plan != cache.get("claude_last_plan"))
         if cli_plan:
             cache["claude_last_plan"] = cli_plan
-        if updated_at is None or cli_at >= updated_at or force_probe or plan_changed:
+        if updated_at is None or cli_at >= updated_at or force_probe or plan_changed or official_override is not _UNSET:
             if cli_official.get("week_used") is not None:
                 week_used = round(float(cli_official["week_used"]))
                 if cli_official.get("week_resets"):
@@ -1547,6 +1563,7 @@ def _codex_plan_label(plan_type):
 
 def _find_codex_bin():
     for cand in (
+        os.environ.get("AIUSAGE_CODEX_BIN"),
         os.environ.get("AOS_CODEX_BIN"),
         os.path.join(HOME, ".local", "bin", "codex"),
         "/opt/homebrew/bin/codex",
@@ -2264,6 +2281,7 @@ GEMINI_PLAN_ALIASES = {
 
 def _find_agy_bin():
     for cand in (
+        os.environ.get("AIUSAGE_AGY_BIN"),
         os.environ.get("AOS_AGY_BIN"),
         os.path.join(HOME, ".local", "bin", "agy"),
         shutil.which("agy"),
@@ -2878,8 +2896,8 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
     est_tag = f" ({plan_label}" + (T("・目安)", " · est.)") if official else (T("・自動)", " · auto)") if plan_mode == "auto" else ")"))
     plan_hint = T("••• からプラン変更可", "change plan in ••• menu")
 
-    # 2. AOS の Gemini API 記録（トークン表示に加算）
-    gp = os.path.join(HOME, ".config", "aos", "gemini-usage.jsonl")
+    # 2. Optional local Gemini usage log & official Gemini CLI (@google/gemini-cli) sessions
+    gp = os.path.join(_external_usage_dir(), "gemini-usage.jsonl")
     for line in read_tail_lines(gp, max_bytes=2_000_000):
         if not line:
             continue
@@ -2899,6 +2917,74 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
             t7 += tok
             if win_start is not None and ts >= win_start:
                 t5 += tok
+
+    gcli = _collect_official_gemini_cli_usage(now)
+    t5 += gcli["tok_5h"]
+    t7 += gcli["tok_7d"]
+    if not official and not active_reset and gcli["has_cli"] and u5 == 0.0 and u7 == 0.0:
+        daily_cap = max(1, int(cfg.get("gemini_cli_daily_limit") or 1000))
+        req_24h = gcli["req_24h"]
+        rem_d = max(0, round(100.0 * (1.0 - min(1.0, req_24h / float(daily_cap)))))
+        cli_tag = " (Gemini CLI)"
+        view_day = {
+            "key": "5h",
+            "slot": "5h",
+            "sub": T("本日", "Today"),
+            "mode": "percent",
+            "percent": rem_d,
+            "center": f"{rem_d}%",
+            "status": rem_status(rem_d),
+            "tip1": T(
+                f"Gemini{cli_tag}  本日 残り {rem_d}%（{req_24h} / {daily_cap} 回）",
+                f"Gemini{cli_tag}  Today: {rem_d}% left ({req_24h} / {daily_cap} reqs)",
+            ),
+            "tip2": T(
+                f"24時間 {fmt_tokens(gcli['tok_24h'])} トークン・上限は config.json で調整可",
+                f"24h {fmt_tokens(gcli['tok_24h'])} tokens · adjust cap in config.json",
+            ) + CLICK,
+        }
+        view_wk = {
+            "key": "week",
+            "slot": "week",
+            "sub": T("7日", "7d"),
+            "mode": "percent",
+            "percent": rem_d,
+            "center": f"{rem_d}%",
+            "status": rem_status(rem_d),
+            "tip1": T(
+                f"Gemini{cli_tag}  7日間 {gcli['req_7d']} 回（{fmt_tokens(gcli['tok_7d'])} トークン）",
+                f"Gemini{cli_tag}  7d: {gcli['req_7d']} reqs ({fmt_tokens(gcli['tok_7d'])} tokens)",
+            ),
+            "tip2": T(
+                f"本日 {req_24h} / {daily_cap} 回",
+                f"Today {req_24h} / {daily_cap} reqs",
+            ) + CLICK,
+        }
+        view_ex = {
+            "key": "extra",
+            "slot": "extra",
+            "sub": T("トークン", "Tokens"),
+            "mode": "tokens",
+            "percent": None,
+            "center": fmt_tokens(gcli["tok_24h"]),
+            "status": "info",
+            "tip1": T(
+                f"Gemini{cli_tag}  直近24時間 {fmt_tokens(gcli['tok_24h'])} トークン",
+                f"Gemini{cli_tag}  Last 24h: {fmt_tokens(gcli['tok_24h'])} tokens",
+            ),
+            "tip2": T(
+                f"7日間 {fmt_tokens(gcli['tok_7d'])} トークン（{gcli['req_7d']} 回）",
+                f"7d {fmt_tokens(gcli['tok_7d'])} tokens ({gcli['req_7d']} reqs)",
+            ) + CLICK,
+        }
+        return {
+            "id": "gemini",
+            "label": "Gemini",
+            "plan": "cli",
+            "plan_mode": "cli",
+            "plan_label": "Gemini CLI",
+            "views": [view_day, view_wk, view_ex],
+        }
 
     off_at = official.get("at") if official else None
     rec_note = T(f"記録 {fmt_jst(off_at)}", f"recorded {fmt_jst(off_at)}") if off_at else ""
@@ -3104,6 +3190,420 @@ def collect_gemini(now, cfg, cache=None, force_plan=False, official_override=_UN
         "views": views,
     }
 
+def _collect_official_gemini_cli_usage(now):
+    """Scan official Google Gemini CLI (@google/gemini-cli) session logs under ~/.gemini/tmp/*/chats/."""
+    gem_dir = os.path.join(HOME, ".gemini")
+    has_cli = (
+        os.path.isfile(os.path.join(gem_dir, "oauth_creds.json"))
+        or os.path.isfile(os.path.join(gem_dir, "settings.json"))
+    )
+    req_24h = 0
+    req_7d = 0
+    tok_5h = 0
+    tok_24h = 0
+    tok_7d = 0
+    cutoff_5h = now - 5 * 3600
+    cutoff_24h = now - 86400
+    cutoff_7d = now - 7 * 86400
+    pattern = os.path.join(gem_dir, "tmp", "*", "chats", "session-*.json")
+    for path in glob.glob(pattern):
+        has_cli = True
+        try:
+            if os.path.getmtime(path) < cutoff_7d:
+                continue
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        msgs = data.get("messages") if isinstance(data, dict) else None
+        if not isinstance(msgs, list):
+            continue
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            mtype = str(m.get("type") or m.get("role") or "").lower()
+            toks = m.get("tokens")
+            if mtype not in ("gemini", "model", "assistant") and not isinstance(toks, dict):
+                continue
+            ts = parse_iso(m.get("timestamp") or m.get("createdAt"))
+            if ts is None or ts < cutoff_7d:
+                continue
+            req_7d += 1
+            if ts >= cutoff_24h:
+                req_24h += 1
+            total = 0
+            if isinstance(toks, dict):
+                total = int(toks.get("total") or 0)
+                if total <= 0:
+                    total = (
+                        int(toks.get("input") or 0)
+                        + int(toks.get("output") or 0)
+                        + int(toks.get("cached") or 0)
+                        + int(toks.get("thoughts") or 0)
+                    )
+            tok_7d += total
+            if ts >= cutoff_24h:
+                tok_24h += total
+            if ts >= cutoff_5h:
+                tok_5h += total
+    return {
+        "has_cli": has_cli,
+        "req_24h": req_24h,
+        "req_7d": req_7d,
+        "tok_5h": tok_5h,
+        "tok_24h": tok_24h,
+        "tok_7d": tok_7d,
+    }
+
+
+def _cursor_state_db_path():
+    return os.path.join(HOME, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb")
+
+
+def _cursor_present():
+    auth = _read_cursor_local_auth()
+    return bool(auth.get("cursorAuth/accessToken") or auth.get("cursorAuth/stripeMembershipType"))
+
+
+def _decode_jwt_sub(token):
+    if not token or not isinstance(token, str):
+        return None
+    parts = token.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        payload = parts[1]
+        pad = "=" * ((4 - len(payload) % 4) % 4)
+        raw = base64.urlsafe_b64decode(payload + pad)
+        obj = json.loads(raw.decode("utf-8", errors="ignore"))
+        sub = obj.get("sub")
+        if isinstance(sub, str) and sub:
+            return sub.split("|", 1)[-1]
+    except Exception:
+        return None
+    return None
+
+
+def _read_cursor_local_auth():
+    dbp = _cursor_state_db_path()
+    if not os.path.isfile(dbp):
+        return {}
+    out = {}
+    con = None
+    try:
+        uri = "file:" + urllib.parse.quote(dbp) + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=1.0)
+        cur = con.cursor()
+        cur.execute(
+            "SELECT key, value FROM ItemTable WHERE key IN ("
+            "'cursorAuth/accessToken','cursorAuth/stripeMembershipType','cursorAuth/cachedEmail'"
+            ")"
+        )
+        for k, v in cur.fetchall():
+            if isinstance(v, bytes):
+                v = v.decode("utf-8", errors="ignore")
+            out[str(k)] = str(v) if v is not None else ""
+    except Exception:
+        return {}
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    return out
+
+
+def _allowed_cursor_url(uid):
+    safe_uid = urllib.parse.quote(str(uid), safe="_-")
+    return f"https://cursor.com/api/usage?user={safe_uid}"
+
+
+def _probe_cursor_usage(now, cache, cfg, force=False):
+    if cfg.get("cursor_api") is False:
+        return None
+    ent = cache.get("cursor_official_usage_v1") if isinstance(cache, dict) else None
+    interval = max(120, int(cfg.get("cursor_api_interval_sec") or 300))
+    if not force and isinstance(ent, dict):
+        if ent.get("retry_after") and now < float(ent["retry_after"]):
+            return ent.get("data")
+        if isinstance(ent.get("at"), (int, float)) and (now - float(ent["at"])) < interval and isinstance(ent.get("data"), dict):
+            return ent["data"]
+
+    auth = _read_cursor_local_auth()
+    tok = (auth.get("cursorAuth/accessToken") or "").strip()
+    uid = _decode_jwt_sub(tok)
+    if not tok or not uid:
+        return None
+    url = _allowed_cursor_url(uid)
+    parsed_u = urllib.parse.urlparse(url)
+    if parsed_u.scheme != "https" or parsed_u.hostname != "cursor.com":
+        return None
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Cookie": f"WorkosCursorSessionToken={uid}%3A%3A{tok}",
+            "Accept": "application/json",
+            "User-Agent": "ai-usage-notch",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if isinstance(raw, dict):
+            data = {"at": now, "raw": raw, "plan": auth.get("cursorAuth/stripeMembershipType") or ""}
+            if isinstance(cache, dict):
+                cache["cursor_official_usage_v1"] = {"at": now, "data": data}
+            return data
+    except Exception:
+        if isinstance(cache, dict):
+            prev = ent.get("data") if isinstance(ent, dict) else None
+            cache["cursor_official_usage_v1"] = {"at": now, "data": prev, "retry_after": now + 600}
+            return prev
+    return None
+
+
+def _next_month_ts(iso_str):
+    ts = parse_iso(iso_str)
+    if ts is None:
+        return None
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    y = dt.year + (1 if dt.month == 12 else 0)
+    m = 1 if dt.month == 12 else dt.month + 1
+    day = min(dt.day, 28)
+    return dt.replace(year=y, month=m, day=day).timestamp()
+
+
+def collect_cursor(now, cache, cfg=None, force=False, api_override=_UNSET):
+    cfg = cfg or {}
+    auth = _read_cursor_local_auth() if api_override is _UNSET else {}
+    data = api_override if api_override is not _UNSET else _probe_cursor_usage(now, cache, cfg, force=force)
+    raw = data.get("raw") if isinstance(data, dict) else None
+    plan_raw = (data.get("plan") if isinstance(data, dict) else None) or auth.get("cursorAuth/stripeMembershipType") or ""
+    plan_label = plan_raw.replace("_", " ").strip().title() if plan_raw else "Cursor"
+
+    if isinstance(raw, dict):
+        primary = raw.get("gpt-4") if isinstance(raw.get("gpt-4"), dict) else None
+        if not primary:
+            for v in raw.values():
+                if isinstance(v, dict) and "numRequests" in v:
+                    primary = v
+                    break
+        if isinstance(primary, dict):
+            used = int(primary.get("numRequests") or 0)
+            limit = primary.get("maxRequestUsage")
+            rst_ts = _next_month_ts(raw.get("startOfMonth"))
+            rst_s = T(f"（{fmt_jst(rst_ts)} に戻る）", f" (resets {fmt_jst(rst_ts)})") if rst_ts else ""
+            if isinstance(limit, (int, float)) and limit > 0:
+                rem_f = max(0.0, min(100.0, 100.0 * (1.0 - used / float(limit))))
+                rem = round(rem_f)
+                rem_cnt = max(0, int(limit) - used)
+                v_month = {
+                    "key": "extra",
+                    "slot": "extra",
+                    "sub": T("月間", "Month"),
+                    "mode": "percent",
+                    "percent": rem,
+                    "center": f"{rem}%",
+                    "status": rem_status(rem),
+                    "tip1": T(
+                        f"Cursor ({plan_label})  Fast 残り {rem}%（残 {rem_cnt} / {int(limit)}）{rst_s}",
+                        f"Cursor ({plan_label})  Fast: {rem}% left ({rem_cnt} / {int(limit)}){rst_s}",
+                    ),
+                    "tip2": T(f"今月 {used} 回使用", f"{used} requests used this cycle") + CLICK,
+                }
+                v_week = dict(v_month, key="week", slot="week", sub=T("Fast枠", "Fast"))
+                v_5h = dict(v_month, key="5h", slot="5h", sub=T("Fast枠", "Fast"))
+                return {"id": "cursor", "label": "Cursor", "plan_label": plan_label, "views": [v_5h, v_week, v_month]}
+            v_cnt = {
+                "key": "extra",
+                "slot": "extra",
+                "sub": T("今月", "Month"),
+                "mode": "tokens",
+                "percent": None,
+                "center": str(used)[:5],
+                "status": "info",
+                "tip1": T(f"Cursor ({plan_label})  今月 {used} 回使用{rst_s}", f"Cursor ({plan_label})  {used} requests this cycle{rst_s}"),
+                "tip2": T("上限なしプランまたは上限未設定", "Unlimited or no hard request cap") + CLICK,
+            }
+            return {
+                "id": "cursor",
+                "label": "Cursor",
+                "plan_label": plan_label,
+                "views": [dict(v_cnt, key="5h", slot="5h"), dict(v_cnt, key="week", slot="week"), v_cnt],
+            }
+
+    short_plan = plan_label[:5] if plan_raw else "--"
+    v_fb = {
+        "key": "week",
+        "slot": "week",
+        "sub": T("ローカル", "Local"),
+        "mode": "percent",
+        "percent": None,
+        "center": short_plan,
+        "status": "info" if plan_raw else "none",
+        "tip1": T(f"Cursor ({plan_label})  残量API未取得", f"Cursor ({plan_label})  Usage API unavailable"),
+        "tip2": T("Cursor にログイン中かつ cursor_api: true で残量表示", "Sign into Cursor with cursor_api: true to show quota") + CLICK,
+    }
+    return {
+        "id": "cursor",
+        "label": "Cursor",
+        "plan_label": plan_label,
+        "views": [dict(v_fb, key="5h", slot="5h"), v_fb, dict(v_fb, key="extra", slot="extra")],
+    }
+
+
+def _copilot_present():
+    if os.path.isdir(os.path.join(HOME, ".config", "github-copilot")):
+        return True
+    for base in (os.path.join(HOME, ".vscode", "extensions"), os.path.join(HOME, ".cursor", "extensions")):
+        if glob.glob(os.path.join(base, "github.copilot*")):
+            return True
+    return False
+
+
+def _read_copilot_token(cfg):
+    cfg_dir = os.path.join(HOME, ".config", "github-copilot")
+    for fname in ("hosts.json", "apps.json"):
+        p = os.path.join(cfg_dir, fname)
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                for v in obj.values():
+                    if isinstance(v, dict) and isinstance(v.get("oauth_token"), str) and v["oauth_token"].strip():
+                        return v["oauth_token"].strip()
+        except Exception:
+            continue
+    if cfg.get("copilot_gh_cli", True):
+        gh = shutil.which("gh") or ("/opt/homebrew/bin/gh" if os.path.isfile("/opt/homebrew/bin/gh") else "/usr/local/bin/gh")
+        if gh and os.path.isfile(gh) and os.access(gh, os.X_OK):
+            try:
+                r = subprocess.run([gh, "auth", "token"], capture_output=True, text=True, timeout=3)
+                if r.returncode == 0 and r.stdout.strip():
+                    return r.stdout.strip()
+            except Exception:
+                pass
+    return None
+
+
+def _probe_copilot_usage(now, cache, cfg, force=False):
+    if cfg.get("copilot_api") is False:
+        return None
+    ent = cache.get("copilot_official_usage_v1") if isinstance(cache, dict) else None
+    interval = max(120, int(cfg.get("copilot_api_interval_sec") or 300))
+    if not force and isinstance(ent, dict):
+        if ent.get("retry_after") and now < float(ent["retry_after"]):
+            return ent.get("data")
+        if isinstance(ent.get("at"), (int, float)) and (now - float(ent["at"])) < interval and isinstance(ent.get("data"), dict):
+            return ent["data"]
+
+    tok = _read_copilot_token(cfg)
+    if not tok:
+        return None
+    url = "https://api.github.com/copilot_internal/user"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"token {tok}",
+            "Accept": "application/json",
+            "Editor-Version": "vscode/1.99.0",
+            "User-Agent": "ai-usage-notch",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if isinstance(raw, dict):
+            data = {"at": now, "raw": raw}
+            if isinstance(cache, dict):
+                cache["copilot_official_usage_v1"] = {"at": now, "data": data}
+            return data
+    except Exception:
+        if isinstance(cache, dict):
+            prev = ent.get("data") if isinstance(ent, dict) else None
+            cache["copilot_official_usage_v1"] = {"at": now, "data": prev, "retry_after": now + 600}
+            return prev
+    return None
+
+
+def collect_copilot(now, cache, cfg=None, force=False, api_override=_UNSET):
+    cfg = cfg or {}
+    data = api_override if api_override is not _UNSET else _probe_copilot_usage(now, cache, cfg, force=force)
+    raw = data.get("raw") if isinstance(data, dict) else None
+    plan_raw = str(raw.get("copilot_plan") or "").strip() if isinstance(raw, dict) else ""
+    plan_label = plan_raw.replace("_", " ").title() if plan_raw else "Copilot"
+
+    if isinstance(raw, dict):
+        snaps = raw.get("quota_snapshots") if isinstance(raw.get("quota_snapshots"), dict) else {}
+        prem = snaps.get("premium_interactions") if isinstance(snaps.get("premium_interactions"), dict) else None
+        chat = snaps.get("chat") if isinstance(snaps.get("chat"), dict) else None
+        rst_date = str(raw.get("quota_reset_date") or "").strip()
+        rst_ts = parse_iso(rst_date) if rst_date else None
+        rst_s = T(f"（{fmt_jst(rst_ts)} に戻る）", f" (resets {fmt_jst(rst_ts)})") if rst_ts else (f" ({rst_date})" if rst_date else "")
+
+        def _snap_pct(s):
+            if not isinstance(s, dict):
+                return None, None, None
+            if s.get("unlimited"):
+                return 100.0, None, None
+            pr = s.get("percent_remaining")
+            if isinstance(pr, (int, float)):
+                return max(0.0, min(100.0, float(pr))), s.get("remaining"), s.get("entitlement")
+            rem_v = s.get("remaining")
+            ent_v = s.get("entitlement")
+            if isinstance(rem_v, (int, float)) and isinstance(ent_v, (int, float)) and ent_v > 0:
+                return max(0.0, min(100.0, (float(rem_v) / float(ent_v)) * 100.0)), rem_v, ent_v
+            return None, None, None
+
+        prem_pct, prem_rem, prem_ent = _snap_pct(prem)
+        chat_pct, _, _ = _snap_pct(chat)
+        if prem_pct is not None:
+            rem_i = round(prem_pct)
+            cnt_note = f" ({int(prem_rem)}/{int(prem_ent)})" if (prem_rem is not None and prem_ent is not None) else ""
+            v_prem = {
+                "key": "extra",
+                "slot": "extra",
+                "sub": T("月間", "Month"),
+                "mode": "percent",
+                "percent": rem_i,
+                "center": f"{rem_i}%",
+                "status": rem_status(rem_i),
+                "tip1": T(
+                    f"GitHub Copilot ({plan_label})  Premium 残り {rem_i}%{cnt_note}{rst_s}",
+                    f"GitHub Copilot ({plan_label})  Premium: {rem_i}% left{cnt_note}{rst_s}",
+                ),
+                "tip2": (
+                    T(f"Chat 残り {round(chat_pct)}%", f"Chat {round(chat_pct)}% left")
+                    if chat_pct is not None
+                    else T("プレミアムリクエスト残量", "Premium request quota")
+                ) + CLICK,
+            }
+            v_w = dict(v_prem, key="week", slot="week", sub=T("Premium", "Premium"))
+            v_5 = dict(v_prem, key="5h", slot="5h", sub=T("Premium", "Premium"))
+            return {"id": "copilot", "label": "Copilot", "plan_label": plan_label, "views": [v_5, v_w, v_prem]}
+
+    v_fb = {
+        "key": "week",
+        "slot": "week",
+        "sub": T("ローカル", "Local"),
+        "mode": "percent",
+        "percent": None,
+        "center": "--",
+        "status": "none",
+        "tip1": T(f"GitHub Copilot ({plan_label})  残量API未取得", f"GitHub Copilot ({plan_label})  Quota unavailable"),
+        "tip2": T("Copilot ログインまたは gh auth login が必要です", "Sign into GitHub Copilot or gh auth login") + CLICK,
+    }
+    return {
+        "id": "copilot",
+        "label": "Copilot",
+        "plan_label": plan_label,
+        "views": [dict(v_fb, key="5h", slot="5h"), v_fb, dict(v_fb, key="extra", slot="extra")],
+    }
+
+
 def _opencode_db_path():
     xdg = os.environ.get("XDG_DATA_HOME")
     if xdg:
@@ -3201,7 +3701,7 @@ def collect_opencode(now, aos, cfg, cache=None):
     cap_m = float(cfg.get("opencode_month_usd") or spec["month"])
     plan_label = spec["label"]
 
-    state_path = os.path.join(HOME, ".config", "aos", "council-state.json")
+    state_path = os.path.join(_external_usage_dir(), "council-state.json")
     down_until = None
     down_limit = None
     if os.path.isfile(state_path):
@@ -3354,9 +3854,10 @@ def main():
                 cache[k].pop("retry_after", None)
     aos = collect_aos_usage(now, cache)
 
-    # Claude / Codex / Gemini の公式残量取得はキャッシュ切れ時に数秒かかるためロック外で並列実行する
-    week_path = os.path.join(HOME, ".config", "aos", "claude-week.json")
-    claude_sub_off = os.path.isfile(os.path.join(HOME, ".config", "aos", "claude-sub-off"))
+    # Claude / Codex / Gemini / Cursor / Copilot official usage probes run in parallel outside the cache lock
+    ext_dir = _external_usage_dir()
+    week_path = os.path.join(ext_dir, "claude-week.json")
+    claude_sub_off = os.path.isfile(os.path.join(ext_dir, "claude-sub-off"))
     claude_week_fresh = False
     if not force_refresh and os.path.isfile(week_path):
         try:
@@ -3368,13 +3869,20 @@ def main():
         except Exception:
             pass
 
+    cursor_installed = _cursor_present()
+    copilot_installed = _copilot_present()
+
     skip_claude_probe = "claude" in skip_ids
     skip_codex_probe = "codex" in skip_ids
     skip_gemini_probe = "gemini" in skip_ids
+    skip_cursor_probe = ("cursor" in skip_ids) or (not cursor_installed)
+    skip_copilot_probe = ("copilot" in skip_ids) or (not copilot_installed)
 
     claude_cache_sub = {"claude_official_usage_v1": cache.get("claude_official_usage_v1")}
     codex_cache_sub = {"codex_official_usage_v1": cache.get("codex_official_usage_v1")}
     gemini_cache_sub = {"gemini_official_usage_v1": cache.get("gemini_official_usage_v1")}
+    cursor_cache_sub = {"cursor_official_usage_v1": cache.get("cursor_official_usage_v1")}
+    copilot_cache_sub = {"copilot_official_usage_v1": cache.get("copilot_official_usage_v1")}
 
     cached_cl_ent = cache.get("claude_official_usage_v1") or {}
     claude_off = (
@@ -3407,11 +3915,15 @@ def main():
         )
         else None
     )
+    cursor_off = None
+    copilot_off = None
 
-    with ThreadPoolExecutor(max_workers=3) as ex:
+    with ThreadPoolExecutor(max_workers=5) as ex:
         fut_c = None if (claude_week_fresh or skip_claude_probe) else ex.submit(_probe_claude_usage, now, claude_cache_sub, cfg, force_refresh)
         fut_x = None if skip_codex_probe else ex.submit(_probe_codex_usage, now, codex_cache_sub, cfg, force_refresh)
         fut_g = None if skip_gemini_probe else ex.submit(_probe_gemini_usage, now, gemini_cache_sub, cfg, force_refresh)
+        fut_cur = None if skip_cursor_probe else ex.submit(_probe_cursor_usage, now, cursor_cache_sub, cfg, force_refresh)
+        fut_cop = None if skip_copilot_probe else ex.submit(_probe_copilot_usage, now, copilot_cache_sub, cfg, force_refresh)
         if fut_c is not None:
             try:
                 claude_off = fut_c.result()
@@ -3427,6 +3939,16 @@ def main():
                 gemini_off = fut_g.result()
             except Exception:
                 gemini_off = None
+        if fut_cur is not None:
+            try:
+                cursor_off = fut_cur.result()
+            except Exception:
+                cursor_off = None
+        if fut_cop is not None:
+            try:
+                copilot_off = fut_cop.result()
+            except Exception:
+                copilot_off = None
 
     if claude_cache_sub.get("claude_official_usage_v1") is not None:
         cache["claude_official_usage_v1"] = claude_cache_sub["claude_official_usage_v1"]
@@ -3434,22 +3956,34 @@ def main():
         cache["codex_official_usage_v1"] = codex_cache_sub["codex_official_usage_v1"]
     if gemini_cache_sub.get("gemini_official_usage_v1") is not None:
         cache["gemini_official_usage_v1"] = gemini_cache_sub["gemini_official_usage_v1"]
+    if cursor_cache_sub.get("cursor_official_usage_v1") is not None:
+        cache["cursor_official_usage_v1"] = cursor_cache_sub["cursor_official_usage_v1"]
+    if copilot_cache_sub.get("copilot_official_usage_v1") is not None:
+        cache["copilot_official_usage_v1"] = copilot_cache_sub["copilot_official_usage_v1"]
 
     claude_item = collect_claude(now, aos, cache, cfg, force_probe=force_refresh, official_override=claude_off, skip_probe=skip_claude_probe, sub_off=claude_sub_off)
     items = [
         claude_item,
         collect_codex(now, cache, cfg, force_plan=force_refresh, official_override=codex_off),
         collect_gemini(now, cfg, cache, force_plan=force_refresh, official_override=gemini_off, skip_probe=skip_gemini_probe),
+        collect_cursor(now, cache, cfg, force=force_refresh, api_override=cursor_off),
+        collect_copilot(now, cache, cfg, force=force_refresh, api_override=copilot_off),
         collect_opencode(now, aos, cfg, cache),
     ] + collect_custom(cfg)
     save_cache_locked(cache)
 
+    gem_dir = os.path.join(HOME, ".gemini")
     present = {
         "claude": os.path.isdir(os.path.join(HOME, ".claude")) and not bool(claude_item.get("sub_ended")),
         "codex": os.path.isdir(os.path.join(HOME, ".codex")),
-        "gemini": bool(glob.glob(os.path.join(HOME, ".gemini", "antigravity*", "brain")))
+        "gemini": bool(glob.glob(os.path.join(gem_dir, "antigravity*", "brain")))
         or bool(glob.glob(os.path.join(HOME, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain")))
-        or os.path.isfile(os.path.join(HOME, ".config", "aos", "gemini-usage.jsonl")),
+        or os.path.isfile(os.path.join(gem_dir, "oauth_creds.json"))
+        or os.path.isfile(os.path.join(gem_dir, "settings.json"))
+        or bool(glob.glob(os.path.join(gem_dir, "tmp", "*", "chats", "session-*.json")))
+        or os.path.isfile(os.path.join(ext_dir, "gemini-usage.jsonl")),
+        "cursor": cursor_installed,
+        "copilot": copilot_installed,
         "opencode": os.path.isfile(_opencode_db_path())
         or aos.get("go_30d", 0) > 0,
     }
