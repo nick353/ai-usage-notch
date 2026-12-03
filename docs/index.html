@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Usage Notch — Every AI quota &amp; live agent pulse, living in your Mac notch.</title>
+  <meta name="description" content="Native macOS HUD for Claude, Codex, Gemini, Cursor &amp; GitHub Copilot. Auto-switches between MacBook Top Notch and Side Edge, tracks live running agents, burn-rate ETA, and exports a CLI statusline." />
+  <meta property="og:title" content="AI Usage Notch for macOS" />
+  <meta property="og:description" content="Track Claude, Codex, Gemini, Cursor &amp; GitHub Copilot in your MacBook Top Notch or monitor Side Edge — with live agent pulse and burn-rate ETA." />
+  <meta property="og:image" content="https://nick353.github.io/ai-usage-notch/social-preview.png" />
+  <meta property="og:type" content="website" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <style>
+    :root {
+      --bg: #06080d;
+      --surface: #0f121b;
+      --surface-2: #161a26;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text: #f3f6fb;
+      --muted: #98a2b7;
+      --green: #5ccc73;
+      --blue: #61adfa;
+      --amber: #f5ae33;
+      --red: #f53b36;
+      --radius: 16px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
+      background:
+        radial-gradient(920px 520px at 50% -120px, rgba(92, 204, 115, 0.14), transparent 65%),
+        radial-gradient(680px 420px at 18% 12%, rgba(97, 173, 250, 0.12), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; text-decoration: none; }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+
+    header {
+      position: sticky; top: 0; z-index: 40;
+      backdrop-filter: blur(14px);
+      background: rgba(6, 8, 13, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav { display: flex; align-items: center; justify-content: space-between; height: 64px; gap: 16px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+    .brand-ring {
+      width: 14px; height: 14px; border-radius: 999px;
+      border: 2.5px solid var(--green); border-right-color: var(--blue);
+    }
+    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 14px; color: var(--muted); }
+    .nav-links a:hover { color: var(--text); }
+    .star-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 7px 14px; border-radius: 999px;
+      background: var(--surface-2); border: 1px solid var(--border-strong);
+      font-size: 13px; font-weight: 600;
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .star-pill:hover { transform: translateY(-1px); border-color: rgba(255,255,255,0.34); }
+    .star-count { color: var(--amber); font-variant-numeric: tabular-nums; }
+
+    .hero { padding: 78px 0 48px; text-align: center; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 14px; border-radius: 999px;
+      border: 1px solid var(--border); background: rgba(255,255,255,0.03);
+      color: var(--muted); font-size: 13px; font-weight: 500; margin-bottom: 22px;
+    }
+    .eyebrow strong { color: var(--green); font-weight: 600; }
+    h1 {
+      font-size: clamp(36px, 6vw, 62px);
+      line-height: 1.07; letter-spacing: -0.035em; font-weight: 800;
+      max-width: 860px; margin: 0 auto 20px;
+      background: linear-gradient(180deg, #ffffff 35%, #a8b4cb 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .lead {
+      max-width: 680px; margin: 0 auto 32px;
+      font-size: clamp(16px, 2vw, 19px); color: var(--muted);
+    }
+    .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 20px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 9px;
+      padding: 13px 22px; border-radius: 12px; font-weight: 650; font-size: 15px;
+      border: 1px solid transparent; cursor: pointer;
+      transition: transform 0.15s ease, background 0.15s ease;
+    }
+    .btn-primary { background: #ffffff; color: #06080d; }
+    .btn-primary:hover { transform: translateY(-1px); background: #e8ecf4; }
+    .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border-strong); }
+    .btn-secondary:hover { transform: translateY(-1px); border-color: rgba(255,255,255,0.34); }
+
+    .brew-box {
+      display: inline-flex; align-items: center; gap: 12px; max-width: 100%; overflow-x: auto;
+      padding: 10px 14px 10px 18px; border-radius: 12px;
+      background: var(--surface); border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px; color: #d7deee;
+    }
+    .brew-box code { white-space: nowrap; }
+    .copy-btn {
+      border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text);
+      border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .copy-btn:hover { background: #22283a; }
+
+    .stage {
+      margin: 42px auto 0; max-width: 920px;
+      border-radius: 20px; padding: 10px;
+      background: linear-gradient(180deg, rgba(255,255,255,0.08), rgba(255,255,255,0.02));
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 32px 90px rgba(0, 0, 0, 0.65);
+    }
+    .stage-inner { border-radius: 13px; overflow: hidden; background: #0a0d14; }
+    .stage img { width: 100%; display: block; }
+
+    section { padding: 72px 0; }
+    .sec-head { text-align: center; max-width: 680px; margin: 0 auto 42px; }
+    .sec-head h2 { font-size: clamp(26px, 4vw, 38px); letter-spacing: -0.025em; margin-bottom: 10px; }
+    .sec-head p { color: var(--muted); font-size: 16px; }
+
+    .providers {
+      display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 26px;
+    }
+    .pill {
+      padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 600;
+      background: var(--surface); border: 1px solid var(--border); color: #dce3f3;
+    }
+
+    .bento { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 24px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .card.wide { grid-column: span 2; }
+    .badge {
+      display: inline-flex; width: fit-content; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: rgba(97, 173, 250, 0.13); color: var(--blue);
+    }
+    .badge.green { background: rgba(92, 204, 115, 0.14); color: var(--green); }
+    .badge.amber { background: rgba(245, 174, 51, 0.14); color: var(--amber); }
+    .card h3 { font-size: 18px; letter-spacing: -0.015em; }
+    .card p { color: var(--muted); font-size: 14.5px; }
+
+    .code-panel {
+      background: #0c0e15; border: 1px solid var(--border-strong);
+      border-radius: var(--radius); overflow: hidden; max-width: 820px; margin: 0 auto;
+    }
+    .code-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 16px; border-bottom: 1px solid var(--border);
+      font-size: 12.5px; color: var(--muted); background: var(--surface);
+    }
+    pre {
+      padding: 18px 20px; overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px; line-height: 1.65; color: #dbe3f5;
+    }
+
+    footer {
+      border-top: 1px solid var(--border); padding: 36px 0 54px;
+      color: var(--muted); font-size: 13.5px; text-align: center;
+    }
+    footer a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+
+    @media (max-width: 820px) {
+      .bento { grid-template-columns: 1fr; }
+      .card.wide { grid-column: span 1; }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="#">
+        <span class="brand-ring"></span>
+        <span>AI Usage Notch</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#statusline">CLI Statusline</a>
+        <a href="https://nick353.github.io/work-recorder/">Work Recorder</a>
+      </nav>
+      <a class="star-pill" href="https://github.com/nick353/ai-usage-notch" target="_blank" rel="noopener">
+        <span>★ Star on GitHub</span>
+        <span class="star-count" id="gh-stars"></span>
+      </a>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <div class="eyebrow">
+          <strong>v1.1.0 Universal</strong>
+          <span>Top Notch + Side Edge Auto · Live Agent Pulse · Burn-Rate ETA</span>
+        </div>
+        <h1>Every AI quota &amp; live agent pulse,<br />living in your Mac notch.</h1>
+        <p class="lead">
+          Never hit a 5-hour or weekly cap mid-refactor again. AI Usage Notch docks to your MacBook physical notch on laptop screens and automatically switches to a 6px side tab on external monitors.
+        </p>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://github.com/nick353/ai-usage-notch/releases/latest">
+            Download DMG (Apple Silicon &amp; Intel)
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/nick353/ai-usage-notch" target="_blank" rel="noopener">
+            View Source on GitHub
+          </a>
+        </div>
+
+        <div class="brew-box">
+          <code id="brew-cmd">brew install --cask nick353/tap/ai-usage-notch</code>
+          <button class="copy-btn" data-copy="brew-cmd">Copy</button>
+        </div>
+
+        <div class="providers">
+          <span class="pill">Claude Code</span>
+          <span class="pill">OpenAI Codex</span>
+          <span class="pill">Google Gemini CLI</span>
+          <span class="pill">Cursor</span>
+          <span class="pill">GitHub Copilot</span>
+          <span class="pill">OpenCode</span>
+        </div>
+
+        <div class="stage">
+          <div class="stage-inner">
+            <video autoplay loop muted playsinline poster="./demo.gif">
+              <source src="./demo.mp4" type="video/mp4" />
+              <img src="./demo.gif" alt="AI Usage Notch expanding smoothly to show multi-provider usage rings" />
+            </video>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Zero menu-bar clutter. Instant signal.</h2>
+          <p>Designed to disappear to 6px while you code — and expand in 60fps the moment you glance over.</p>
+        </div>
+
+        <div class="bento">
+          <div class="card wide">
+            <span class="badge green">Auto Top Notch + Side Edge</span>
+            <h3>Adapts seamlessly between MacBook &amp; external displays</h3>
+            <p>
+              In <strong>Auto</strong> mode, AI Usage Notch docks horizontally beneath your MacBook's physical camera notch and automatically flips to a sleek vertical edge tab when you plug into a Studio Display or ultrawide monitor.
+            </p>
+          </div>
+          <div class="card">
+            <span class="badge green">Live Agent Pulse</span>
+            <h3>See running agents at a glance</h3>
+            <p>
+              Detects active Claude Code, Codex, and Gemini sessions locally and shows a subtle breathing green pulse dot — even while the notch is collapsed.
+            </p>
+          </div>
+          <div class="card">
+            <span class="badge amber">Burn-Rate ETA</span>
+            <h3>Know before you hit the wall</h3>
+            <p>
+              Compares your current usage against elapsed window time and warns when your pace will exhaust a 5-hour or weekly quota early.
+            </p>
+          </div>
+          <div class="card wide">
+            <span class="badge">Privacy First</span>
+            <h3>Read-only local inspection · Zero extra API keys</h3>
+            <p>
+              Reads existing local sessions and official CLI usage views with strict allowlist-only network calls. Zero telemetry, zero background accounts, MIT open source.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="statusline">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Bonus: 1-line CLI statusline for tmux, Starship &amp; Claude Code</h2>
+          <p>Use the exact same collector inside your terminal prompt or agent status bar.</p>
+        </div>
+        <div class="code-panel">
+          <div class="code-bar">
+            <span>Terminal / tmux / Claude Code statusLine</span>
+            <button class="copy-btn" data-copy="sl-cmd">Copy</button>
+          </div>
+          <pre id="sl-cmd">python3 "/Applications/AI Usage Notch.app/Contents/Resources/scripts/collect.py" --statusline
+# Output: ● Claude 72% · Codex 48% · Gemini 91%</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      MIT Licensed · Built by <a href="https://github.com/nick353" target="_blank" rel="noopener">@nick353</a> ·
+      <a href="https://github.com/nick353/ai-usage-notch" target="_blank" rel="noopener">GitHub</a> ·
+      <a href="https://github.com/nick353/ai-usage-notch/blob/main/README.ja.md" target="_blank" rel="noopener">日本語ドキュメント</a>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll(".copy-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const el = document.getElementById(btn.dataset.copy);
+        if (!el) return;
+        const firstLine = el.textContent.trim().split("\n")[0];
+        navigator.clipboard.writeText(firstLine).then(() => {
+          const prev = btn.textContent;
+          btn.textContent = "Copied!";
+          setTimeout(() => { btn.textContent = prev; }, 1600);
+        });
+      });
+    });
+    fetch("https://api.github.com/repos/nick353/ai-usage-notch")
+      .then((r) => r.ok ? r.json() : null)
+      .then((d) => {
+        if (d && typeof d.stargazers_count === "number") {
+          document.getElementById("gh-stars").textContent = d.stargazers_count.toLocaleString();
+        }
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

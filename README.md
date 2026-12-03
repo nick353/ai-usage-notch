@@ -2,16 +2,17 @@
 
 # AI Usage Notch
 
-**See how much of your Claude, Codex, Gemini, Cursor, GitHub Copilot, and OpenCode quota you have left — from a 6px screen-edge notch.**
+**Track Claude, Codex, Gemini, Cursor, GitHub Copilot, and OpenCode quotas — with MacBook Top Notch + external monitor Side Edge auto-switching, live agent pulse, burn-rate ETA, and a CLI statusline.**
 
-*Zero menu-bar clutter. Standalone macOS app (Apple Silicon & Intel) or Hammerspoon script.*
+*Zero menu-bar clutter. Standalone macOS Universal app (Apple Silicon & Intel) or Hammerspoon script.*
 
+[![Website](https://img.shields.io/badge/Website-nick353.github.io-black?logo=githubpages)](https://nick353.github.io/ai-usage-notch/)
 [![CI](https://github.com/nick353/ai-usage-notch/actions/workflows/ci.yml/badge.svg)](https://github.com/nick353/ai-usage-notch/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/nick353/ai-usage-notch?label=download&color=brightgreen)](https://github.com/nick353/ai-usage-notch/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-13%2B%20Universal-black?logo=apple)](https://github.com/nick353/ai-usage-notch/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[English](README.md) | [日本語](README.ja.md)
+[Website](https://nick353.github.io/ai-usage-notch/) | [English](README.md) | [日本語](README.ja.md)
 
 <br />
 
@@ -25,7 +26,10 @@
 
 | | AI Usage Notch | Menu-Bar Monitors (e.g. CodexBar) | Checking Web Dashboards |
 |---|---|---|---|
-| **Menu bar space** | **Zero** (6px screen edge line) | Adds icons to a crowded bar | Requires switching apps/tabs |
+| **Placement** | **Auto Top Notch (MacBook) + Side Edge (Monitor)** | Menu bar only | Browser tabs |
+| **Live Agent Pulse** | **Green pulse dot when Claude / Codex / Gemini is running** | Quota only | No |
+| **Burn-Rate ETA** | **Warns when pace will exhaust 5h / weekly cap early** | Basic % | No |
+| **CLI Statusline** | **`collect.py --statusline` for tmux / Starship / Claude Code** | Varies | No |
 | **Supported AIs** | **Claude, Codex, Gemini (CLI & Antigravity), Cursor, Copilot, OpenCode + Custom** | Varies | One tab per provider |
 | **Time windows** | 1-click sync switch (**5h → Weekly → Monthly / Credits / Extra**) | Per-app popovers | Manual navigation |
 | **Custom metrics** | Built-in shell command rings (OpenRouter, API balance, etc.) | Usually fixed | N/A |
@@ -50,9 +54,16 @@ brew install --cask nick353/tap/ai-usage-notch
 ```
 
 **Or download the `.dmg`:**
-1. Grab **`AI-Usage-Notch-1.0.0-universal.dmg`** from [GitHub Releases](https://github.com/nick353/ai-usage-notch/releases/latest).
+1. Grab **`AI-Usage-Notch-1.1.0-universal.dmg`** from [GitHub Releases](https://github.com/nick353/ai-usage-notch/releases/latest).
 2. Drag **AI Usage Notch.app** into **Applications** and launch it.
-3. Move your mouse to the **right edge** of your screen.
+3. On a MacBook with a camera notch, hover beneath the top notch; on an external display, hover the right screen edge. (Switch **Placement → Auto / Top Notch / Right / Left** anytime, and toggle **Launch at Login** from the menu.)
+
+### Bonus: CLI Statusline (`tmux` / Starship / Claude Code `statusLine`)
+
+```bash
+python3 "/Applications/AI Usage Notch.app/Contents/Resources/scripts/collect.py" --statusline
+# Example: ● Claude 68% · Codex 84% · ● Gemini 32%
+```
 
 > **Note on unsigned open-source macOS apps:** On first launch, if macOS says the app cannot be verified, run `xattr -cr "/Applications/AI Usage Notch.app"` once (or Right-click → Open).
 

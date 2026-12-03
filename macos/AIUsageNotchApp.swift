@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 
 // MARK: - Data Models
 
@@ -23,6 +24,8 @@ struct UsageItemData: Decodable {
     let present: Bool?
     let sub_ended: Bool?
     let custom: Bool?
+    let active: Bool?
+    let active_sessions: Int?
     let views: [UsageViewData]
 }
 
@@ -41,6 +44,14 @@ final class AppPrefs {
     var side: String {
         get { d.string(forKey: "notch.side") == "left" ? "left" : "right" }
         set { d.set(newValue == "left" ? "left" : "right", forKey: "notch.side") }
+    }
+
+    var dockMode: String {
+        get {
+            let v = d.string(forKey: "notch.dockMode") ?? "auto"
+            return ["auto", "top", "right", "left"].contains(v) ? v : "auto"
+        }
+        set { d.set(newValue, forKey: "notch.dockMode") }
     }
 
     var yFrac: CGFloat {
@@ -177,12 +188,14 @@ final class TooltipPanel: NSPanel {
         }
 
         let x: CGFloat
-        if side == "left" {
-            x = anchorRect.maxX + 8
+        var y: CGFloat
+        if side == "top" {
+            x = max(screenFrame.minX + 12, min(screenFrame.maxX - w - 12, anchorRect.midX - w / 2))
+            y = anchorRect.minY - h - 8
         } else {
-            x = anchorRect.minX - w - 8
+            x = (side == "left") ? (anchorRect.maxX + 8) : (anchorRect.minX - w - 8)
+            y = anchorRect.midY - h / 2
         }
-        var y = anchorRect.midY - h / 2
         y = max(screenFrame.minY + 12, min(screenFrame.maxY - h - 12, y))
         setFrame(NSRect(x: x, y: y, width: w, height: h), display: true)
         orderFrontRegardless()
@@ -194,16 +207,19 @@ final class TooltipPanel: NSPanel {
 final class UsageNotchView: NSView {
     static let openW: CGFloat = 60
     static let restW: CGFloat = 6
+    static let openHTop: CGFloat = 72
+    static let restHTop: CGFloat = 8
     static let fillet: CGFloat = 10
     static let step: CGFloat = 62
     static let gearH: CGFloat = 22
 
-    var side: String = "right"
-    var currentW: CGFloat = UsageNotchView.restW
+    var side: String = "right" // "right", "left", or "top"
+    var currentW: CGFloat = UsageNotchView.restW // used as current extent (width on side, height on top)
     var items: [UsageItemData] = []
     var activeViewProvider: ((UsageItemData) -> UsageViewData)?
     var hoveredIndex: Int? = nil
     var loading: Bool = false
+    var pulsePhase: CGFloat = 0
 
     var onItemClick: ((Int, NSEvent.ModifierFlags) -> Void)?
     var onGearClick: (() -> Void)?
@@ -222,10 +238,76 @@ final class UsageNotchView: NSView {
         return 26 + step * CGFloat(n - 1) + 42 + gearH
     }
 
+    static func topBodyWidth(for count: Int) -> CGFloat {
+        let n = max(1, count)
+        return 22 + step * CGFloat(n) + 26
+    }
+
+    private func drawPulseDot(cx: CGFloat, cy: CGFloat, alpha: CGFloat, radius: CGFloat = 3.2) {
+        let pulse = 0.55 + 0.45 * sin(pulsePhase)
+        let halo = NSBezierPath(ovalIn: NSRect(x: cx - radius * 1.9, y: cy - radius * 1.9, width: radius * 3.8, height: radius * 3.8))
+        Palette.green.withAlphaComponent(0.28 * pulse * alpha).setFill()
+        halo.fill()
+        let dot = NSBezierPath(ovalIn: NSRect(x: cx - radius, y: cy - radius, width: radius * 2, height: radius * 2))
+        Palette.green.withAlphaComponent(alpha).setFill()
+        dot.fill()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(bounds)
+
+        let anyActive = items.contains { $0.active == true }
+
+        if side == "top" {
+            let bodyW = UsageNotchView.topBodyWidth(for: items.count)
+            let h = currentW
+            let rf = UsageNotchView.fillet
+            let r = min(rf, h / 2)
+            let R = min(16, max(2, h - r))
+            let left = rf - r
+            let k: CGFloat = 0.5523
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: left, y: 0))
+            path.addCurve(to: CGPoint(x: left + r, y: r), control1: CGPoint(x: left + k * r, y: 0), control2: CGPoint(x: left + r, y: r - k * r))
+            path.addLine(to: CGPoint(x: rf, y: h - R))
+            path.addCurve(to: CGPoint(x: rf + R, y: h), control1: CGPoint(x: rf, y: h - R + k * R), control2: CGPoint(x: rf + R - k * R, y: h))
+            path.addLine(to: CGPoint(x: rf + bodyW - R, y: h))
+            path.addCurve(to: CGPoint(x: rf + bodyW, y: h - R), control1: CGPoint(x: rf + bodyW - R + k * R, y: h), control2: CGPoint(x: rf + bodyW, y: h - R + k * R))
+            path.addLine(to: CGPoint(x: rf + bodyW, y: r))
+            path.addCurve(to: CGPoint(x: rf + bodyW + r, y: 0), control1: CGPoint(x: rf + bodyW, y: r - k * r), control2: CGPoint(x: rf + bodyW + r - k * r, y: 0))
+            path.closeSubpath()
+
+            ctx.saveGState()
+            ctx.addPath(path)
+            ctx.setFillColor(Palette.bg.cgColor)
+            ctx.fillPath()
+            ctx.restoreGState()
+
+            let alpha = max(0, min(1, (h - 22) / (UsageNotchView.openHTop - 26)))
+            if alpha <= 0.02 {
+                if anyActive {
+                    drawPulseDot(cx: bounds.width / 2, cy: min(h - 3.5, 4.5), alpha: 0.95, radius: 2.3)
+                }
+                return
+            }
+
+            let cy: CGFloat = 28
+            for (idx, item) in items.enumerated() {
+                let cx = rf + 38 + CGFloat(idx) * UsageNotchView.step
+                drawItem(idx: idx, item: item, cx: cx, cy: cy, alpha: alpha)
+            }
+            let gearX = rf + bodyW - 18
+            drawCentered(
+                loading ? "◦◦" : "•••",
+                cx: gearX,
+                y: cy - 6,
+                font: NSFont.systemFont(ofSize: 10, weight: .bold),
+                color: Palette.gray.withAlphaComponent(alpha * 0.85)
+            )
+            return
+        }
 
         let bodyH = UsageNotchView.bodyHeight(for: items.count)
         let w = currentW
@@ -259,77 +341,19 @@ final class UsageNotchView: NSView {
         ctx.restoreGState()
 
         let alpha = max(0, min(1, (w - 20) / (UsageNotchView.openW - 24)))
-        if alpha <= 0.02 { return }
+        if alpha <= 0.02 {
+            if anyActive {
+                let dotX = (side == "right") ? (bounds.width - 3.2) : 3.2
+                drawPulseDot(cx: dotX, cy: rf + 20, alpha: 0.95, radius: 2.1)
+            }
+            return
+        }
 
         let cx = (side == "right") ? (bounds.width - w / 2) : (w / 2)
 
         for (idx, item) in items.enumerated() {
             let cy = rf + 28 + CGFloat(idx) * UsageNotchView.step
-            let view = activeViewProvider?(item) ?? UsageViewData(key: "none", slot: nil, sub: "", mode: "percent", percent: nil, center: "--", status: "none", tip1: item.label, tip2: "", stale: false)
-            let ringColor = Palette.forStatus(view.status).withAlphaComponent(alpha)
-
-            // Hover highlight
-            if hoveredIndex == idx {
-                let hr = NSRect(x: cx - 25, y: cy - 18, width: 50, height: 54)
-                let hp = NSBezierPath(roundedRect: hr, xRadius: 10, yRadius: 10)
-                NSColor(calibratedWhite: 1.0, alpha: 0.08 * alpha).setFill()
-                hp.fill()
-            }
-
-            // Track ring
-            let radius: CGFloat = 14.2
-            let bgRing = NSBezierPath()
-            bgRing.appendArc(withCenter: NSPoint(x: cx, y: cy), radius: radius, startAngle: 0, endAngle: 360)
-            bgRing.lineWidth = 2.4
-            Palette.dimRing.withAlphaComponent(alpha).setStroke()
-            bgRing.stroke()
-
-            // Value arc (starts at top -90 deg in flipped coords)
-            if let pct = view.percent, pct > 0 {
-                let frac = min(1.0, max(0.0, CGFloat(pct) / 100.0))
-                let arc = NSBezierPath()
-                arc.appendArc(
-                    withCenter: NSPoint(x: cx, y: cy),
-                    radius: radius,
-                    startAngle: -90,
-                    endAngle: -90 + 360 * frac,
-                    clockwise: false
-                )
-                arc.lineWidth = 2.5
-                arc.lineCapStyle = .round
-                ringColor.setStroke()
-                arc.stroke()
-            }
-
-            // Center text
-            let centerStr = view.center ?? "--"
-            let cFontSize: CGFloat = centerStr.count >= 4 ? 8.0 : 9.2
-            drawCentered(
-                centerStr,
-                cx: cx,
-                y: cy - cFontSize * 0.65,
-                font: NSFont.monospacedDigitSystemFont(ofSize: cFontSize, weight: .semibold),
-                color: Palette.white.withAlphaComponent(alpha)
-            )
-
-            // AI Name
-            drawCentered(
-                item.label,
-                cx: cx,
-                y: cy + 16,
-                font: NSFont.systemFont(ofSize: 8.5, weight: .medium),
-                color: Palette.name.withAlphaComponent(alpha)
-            )
-
-            // Sub label
-            let subColor = (view.stale == true ? Palette.amber : Palette.sub).withAlphaComponent(alpha)
-            drawCentered(
-                view.sub ?? "",
-                cx: cx,
-                y: cy + 26.5,
-                font: NSFont.systemFont(ofSize: 7.4, weight: .regular),
-                color: subColor
-            )
+            drawItem(idx: idx, item: item, cx: cx, cy: cy, alpha: alpha)
         }
 
         // Bottom "•••" button
@@ -341,6 +365,72 @@ final class UsageNotchView: NSView {
             y: gearY,
             font: NSFont.systemFont(ofSize: 10, weight: .bold),
             color: Palette.gray.withAlphaComponent(alpha * 0.85)
+        )
+    }
+
+    private func drawItem(idx: Int, item: UsageItemData, cx: CGFloat, cy: CGFloat, alpha: CGFloat) {
+        let view = activeViewProvider?(item) ?? UsageViewData(key: "none", slot: nil, sub: "", mode: "percent", percent: nil, center: "--", status: "none", tip1: item.label, tip2: "", stale: false)
+        let ringColor = Palette.forStatus(view.status).withAlphaComponent(alpha)
+
+        if hoveredIndex == idx {
+            let hr = NSRect(x: cx - 25, y: cy - 18, width: 50, height: 54)
+            let hp = NSBezierPath(roundedRect: hr, xRadius: 10, yRadius: 10)
+            NSColor(calibratedWhite: 1.0, alpha: 0.08 * alpha).setFill()
+            hp.fill()
+        }
+
+        let radius: CGFloat = 14.2
+        let bgRing = NSBezierPath()
+        bgRing.appendArc(withCenter: NSPoint(x: cx, y: cy), radius: radius, startAngle: 0, endAngle: 360)
+        bgRing.lineWidth = 2.4
+        Palette.dimRing.withAlphaComponent(alpha).setStroke()
+        bgRing.stroke()
+
+        if let pct = view.percent, pct > 0 {
+            let frac = min(1.0, max(0.0, CGFloat(pct) / 100.0))
+            let arc = NSBezierPath()
+            arc.appendArc(
+                withCenter: NSPoint(x: cx, y: cy),
+                radius: radius,
+                startAngle: -90,
+                endAngle: -90 + 360 * frac,
+                clockwise: false
+            )
+            arc.lineWidth = 2.5
+            arc.lineCapStyle = .round
+            ringColor.setStroke()
+            arc.stroke()
+        }
+
+        if item.active == true {
+            drawPulseDot(cx: cx + 13.5, cy: cy - 12.5, alpha: alpha, radius: 2.8)
+        }
+
+        let centerStr = view.center ?? "--"
+        let cFontSize: CGFloat = centerStr.count >= 4 ? 8.0 : 9.2
+        drawCentered(
+            centerStr,
+            cx: cx,
+            y: cy - cFontSize * 0.65,
+            font: NSFont.monospacedDigitSystemFont(ofSize: cFontSize, weight: .semibold),
+            color: Palette.white.withAlphaComponent(alpha)
+        )
+
+        drawCentered(
+            item.label,
+            cx: cx,
+            y: cy + 16,
+            font: NSFont.systemFont(ofSize: 8.5, weight: .medium),
+            color: Palette.name.withAlphaComponent(alpha)
+        )
+
+        let subColor = (view.stale == true ? Palette.amber : Palette.sub).withAlphaComponent(alpha)
+        drawCentered(
+            view.sub ?? "",
+            cx: cx,
+            y: cy + 26.5,
+            font: NSFont.systemFont(ofSize: 7.4, weight: .regular),
+            color: subColor
         )
     }
 
@@ -357,6 +447,13 @@ final class UsageNotchView: NSView {
 
     func itemIndex(at localPoint: NSPoint) -> Int? {
         let rf = UsageNotchView.fillet
+        if side == "top" {
+            for idx in 0..<items.count {
+                let cx = rf + 38 + CGFloat(idx) * UsageNotchView.step
+                if abs(localPoint.x - cx) <= 28 { return idx }
+            }
+            return nil
+        }
         for idx in 0..<items.count {
             let cy = rf + 28 + CGFloat(idx) * UsageNotchView.step
             if localPoint.y >= cy - 18 && localPoint.y <= cy + 38 {
@@ -367,16 +464,26 @@ final class UsageNotchView: NSView {
     }
 
     func isGear(at localPoint: NSPoint) -> Bool {
-        let bodyH = UsageNotchView.bodyHeight(for: items.count)
         let rf = UsageNotchView.fillet
+        if side == "top" {
+            let bodyW = UsageNotchView.topBodyWidth(for: items.count)
+            return localPoint.x >= rf + bodyW - 34
+        }
+        let bodyH = UsageNotchView.bodyHeight(for: items.count)
         return localPoint.y >= rf + bodyH - UsageNotchView.gearH - 2
     }
 
     func itemAnchorRectOnScreen(index: Int) -> NSRect? {
         guard let win = window, index >= 0 && index < items.count else { return nil }
         let rf = UsageNotchView.fillet
-        let cyFlipped = rf + 28 + CGFloat(index) * UsageNotchView.step
-        let localRect = NSRect(x: 0, y: cyFlipped - 16, width: bounds.width, height: 32)
+        let localRect: NSRect
+        if side == "top" {
+            let cx = rf + 38 + CGFloat(index) * UsageNotchView.step
+            localRect = NSRect(x: cx - 26, y: 0, width: 52, height: bounds.height)
+        } else {
+            let cyFlipped = rf + 28 + CGFloat(index) * UsageNotchView.step
+            localRect = NSRect(x: 0, y: cyFlipped - 16, width: bounds.width, height: 32)
+        }
         let winRect = convert(localRect, to: nil)
         return win.convertToScreen(winRect)
     }
@@ -454,7 +561,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         setupPanel()
         setupTimers()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(screenParamsChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
         refreshUsage(forcePlan: false)
+        checkForUpdates(silent: true)
+    }
+
+    @objc private func screenParamsChanged() {
+        repositionPanel()
     }
 
     private func ensureConfigFile() {
@@ -546,6 +664,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 present: true,
                 sub_ended: false,
                 custom: false,
+                active: false,
+                active_sessions: 0,
                 views: [UsageViewData(
                     key: "init",
                     slot: "week",
@@ -566,20 +686,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSScreen.main ?? NSScreen.screens.first!
     }
 
+    private func effectivePlacement() -> String {
+        switch prefs.dockMode {
+        case "top": return "top"
+        case "left": return "left"
+        case "right": return "right"
+        default:
+            let scr = activeScreen()
+            if scr.safeAreaInsets.top > 0 { return "top" }
+            return prefs.side
+        }
+    }
+
+    private func restExtent(for placement: String) -> CGFloat {
+        placement == "top" ? UsageNotchView.restHTop : UsageNotchView.restW
+    }
+
+    private func openExtent(for placement: String) -> CGFloat {
+        placement == "top" ? UsageNotchView.openHTop : UsageNotchView.openW
+    }
+
     private func repositionPanel() {
-        let sf = activeScreen().visibleFrame
-        let full = activeScreen().frame
-        let bodyH = UsageNotchView.bodyHeight(for: visibleItems.isEmpty ? notchView.items.count : visibleItems.count)
-        let totalH = bodyH + UsageNotchView.fillet * 2
-        let w = UsageNotchView.openW
+        let scr = activeScreen()
+        let sf = scr.visibleFrame
+        let full = scr.frame
+        let placement = effectivePlacement()
+        let count = visibleItems.isEmpty ? notchView.items.count : visibleItems.count
 
-        let x = (prefs.side == "left") ? full.minX : (full.maxX - w)
-        var y = sf.minY + sf.height * (1.0 - prefs.yFrac) - totalH / 2
-        y = max(sf.minY + 8, min(sf.maxY - totalH - 8, y))
+        if placement == "top" {
+            let bodyW = UsageNotchView.topBodyWidth(for: count)
+            let totalW = bodyW + UsageNotchView.fillet * 2
+            let h = UsageNotchView.openHTop
+            let x = full.midX - totalW / 2
+            let topAnchorY = scr.safeAreaInsets.top > 0 ? (full.maxY - scr.safeAreaInsets.top) : sf.maxY
+            let y = topAnchorY - h
+            panel.setFrame(NSRect(x: x, y: y, width: totalW, height: h), display: true)
+            notchView.frame = NSRect(x: 0, y: 0, width: totalW, height: h)
+        } else {
+            let bodyH = UsageNotchView.bodyHeight(for: count)
+            let totalH = bodyH + UsageNotchView.fillet * 2
+            let w = UsageNotchView.openW
+            let x = (placement == "left") ? full.minX : (full.maxX - w)
+            var y = sf.minY + sf.height * (1.0 - prefs.yFrac) - totalH / 2
+            y = max(sf.minY + 8, min(sf.maxY - totalH - 8, y))
+            panel.setFrame(NSRect(x: x, y: y, width: w, height: totalH), display: true)
+            notchView.frame = NSRect(x: 0, y: 0, width: w, height: totalH)
+        }
 
-        panel.setFrame(NSRect(x: x, y: y, width: w, height: totalH), display: true)
-        notchView.frame = NSRect(x: 0, y: 0, width: w, height: totalH)
-        notchView.side = prefs.side
+        if notchView.side != placement {
+            let rest = restExtent(for: placement)
+            currentW = rest
+            targetW = rest
+            notchView.currentW = rest
+        }
+        notchView.side = placement
         notchView.needsDisplay = true
     }
 
@@ -598,8 +758,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func tickMouse() {
         let m = NSEvent.mouseLocation
         let pf = panel.frame
+        let placement = notchView.side
+        let rest = restExtent(for: placement)
+        let open = openExtent(for: placement)
+
         let edgeHotRect: NSRect
-        if prefs.side == "left" {
+        if placement == "top" {
+            let hotH = max(currentW + 12, 18)
+            edgeHotRect = NSRect(x: pf.minX, y: pf.maxY - hotH, width: pf.width, height: hotH + 20)
+        } else if placement == "left" {
             edgeHotRect = NSRect(x: pf.minX - 2, y: pf.minY, width: max(currentW + 10, 16), height: pf.height)
         } else {
             edgeHotRect = NSRect(x: pf.maxX - max(currentW + 10, 16), y: pf.minY, width: max(currentW + 10, 16) + 2, height: pf.height)
@@ -608,8 +775,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let inside = edgeHotRect.contains(m)
         if inside {
             closeDeadline = nil
-            targetW = UsageNotchView.openW
-            if currentW > UsageNotchView.openW * 0.75 {
+            targetW = open
+            if currentW > open * 0.75 {
                 let winPt = panel.convertPoint(fromScreen: m)
                 let local = notchView.convert(winPt, from: nil)
                 let idx = notchView.itemIndex(at: local)
@@ -625,11 +792,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 notchView.needsDisplay = true
                 tooltip.orderOut(nil)
             }
-            if targetW > UsageNotchView.restW {
+            if targetW > rest {
                 if closeDeadline == nil {
                     closeDeadline = Date().addingTimeInterval(0.32)
                 } else if let dl = closeDeadline, Date() >= dl {
-                    targetW = UsageNotchView.restW
+                    targetW = rest
                     closeDeadline = nil
                 }
             }
@@ -637,18 +804,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func tickAnim() {
-        let diff = targetW - currentW
-        if abs(diff) < 0.25 {
-            if currentW != targetW {
-                currentW = targetW
-                notchView.currentW = currentW
-                notchView.needsDisplay = true
-            }
-            return
+        var dirty = false
+        if notchView.items.contains(where: { $0.active == true }) {
+            notchView.pulsePhase += 0.08
+            dirty = true
         }
-        currentW += diff * 0.24
-        notchView.currentW = currentW
-        notchView.needsDisplay = true
+        let diff = targetW - currentW
+        if abs(diff) >= 0.25 {
+            currentW += diff * 0.24
+            notchView.currentW = currentW
+            dirty = true
+        } else if currentW != targetW {
+            currentW = targetW
+            notchView.currentW = currentW
+            dirty = true
+        }
+        if dirty {
+            notchView.needsDisplay = true
+        }
     }
 
     private func updateTooltip(for index: Int?) {
@@ -663,7 +836,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             tip1: view.tip1 ?? item.label,
             tip2: view.tip2 ?? "",
             anchorRect: anchor,
-            side: prefs.side,
+            side: notchView.side,
             screenFrame: activeScreen().visibleFrame
         )
     }
@@ -758,19 +931,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshItem.target = self
         menu.addItem(refreshItem)
 
-        let sideTitle = (prefs.side == "right") ? L("左端へ移動", "Dock to Left Edge") : L("右端へ移動", "Dock to Right Edge")
-        let sideItem = NSMenuItem(title: sideTitle, action: #selector(toggleSide), keyEquivalent: "")
-        sideItem.target = self
-        menu.addItem(sideItem)
+        let posHeader = NSMenuItem(title: L("表示位置", "Placement"), action: nil, keyEquivalent: "")
+        posHeader.isEnabled = false
+        menu.addItem(posHeader)
+        for (modeKey, label) in [
+            ("auto", L("自動（MacBookは上部ノッチ / 外部画面は端）", "Auto (Top Notch on MacBook / Side on Monitor)")),
+            ("top", L("上部ノッチ（横並び）", "Top Notch (Horizontal)")),
+            ("right", L("右端（縦並び）", "Right Edge (Vertical)")),
+            ("left", L("左端（縦並び）", "Left Edge (Vertical)"))
+        ] {
+            let mi = NSMenuItem(title: "  " + label, action: #selector(selectDockMode(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = modeKey
+            mi.state = (prefs.dockMode == modeKey) ? .on : .off
+            menu.addItem(mi)
+        }
+
+        menu.addItem(.separator())
+        let slItem = NSMenuItem(title: L("CLI ステータスラインコマンドをコピー", "Copy CLI Statusline Command"), action: #selector(copyStatuslineCommand), keyEquivalent: "")
+        slItem.target = self
+        menu.addItem(slItem)
 
         let barItem = NSMenuItem(title: L("メニューバーアイコンを表示", "Show Menu Bar Icon"), action: #selector(toggleMenuBarIcon), keyEquivalent: "")
         barItem.target = self
         barItem.state = prefs.showMenuBarIcon ? .on : .off
         menu.addItem(barItem)
 
+        let loginItem = NSMenuItem(title: L("ログイン時に自動起動", "Launch at Login"), action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        loginItem.target = self
+        loginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+        menu.addItem(loginItem)
+
         let cfgItem = NSMenuItem(title: L("設定ファイルを開く (config.json)", "Open config.json"), action: #selector(openConfig), keyEquivalent: ",")
         cfgItem.target = self
         menu.addItem(cfgItem)
+
+        let updItem = NSMenuItem(title: L("アップデートを確認...", "Check for Updates..."), action: #selector(menuCheckUpdates), keyEquivalent: "")
+        updItem.target = self
+        menu.addItem(updItem)
 
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: L("AI Usage Notch を終了", "Quit AI Usage Notch"), action: #selector(quitApp), keyEquivalent: "q")
@@ -782,7 +980,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showContextMenu() {
         tooltip.orderOut(nil)
         let menu = buildMenu()
-        let pt = NSPoint(x: prefs.side == "left" ? notchView.bounds.width : 0, y: notchView.bounds.height - 20)
+        let pt: NSPoint
+        if notchView.side == "top" {
+            pt = NSPoint(x: notchView.bounds.width - 28, y: notchView.bounds.height - 6)
+        } else {
+            pt = NSPoint(x: notchView.side == "left" ? notchView.bounds.width : 0, y: notchView.bounds.height - 20)
+        }
         menu.popUp(positioning: nil, at: pt, in: notchView)
     }
 
@@ -815,9 +1018,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshUsage(forcePlan: true)
     }
 
-    @objc private func toggleSide() {
-        prefs.side = (prefs.side == "right") ? "left" : "right"
+    @objc private func selectDockMode(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        prefs.dockMode = mode
+        if mode == "left" || mode == "right" {
+            prefs.side = mode
+        }
         repositionPanel()
+    }
+
+    @objc private func copyStatuslineCommand() {
+        let script = collectorScriptPath() ?? "/Applications/AI Usage Notch.app/Contents/Resources/scripts/collect.py"
+        let cmd = "python3 \"\(script)\" --statusline"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            // Ignore when running outside /Applications during dev
+        }
+    }
+
+    @objc private func menuCheckUpdates() {
+        checkForUpdates(silent: false)
+    }
+
+    private func checkForUpdates(silent: Bool) {
+        let current = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
+        if silent {
+            let last = UserDefaults.standard.double(forKey: "notch.lastUpdateCheck")
+            if Date().timeIntervalSince1970 - last < 86400 { return }
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "notch.lastUpdateCheck")
+        }
+        guard let url = URL(string: "https://api.github.com/repos/nick353/ai-usage-notch/releases/latest") else { return }
+        var req = URLRequest(url: url)
+        req.setValue("AIUsageNotch/\(current)", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            guard let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = obj["tag_name"] as? String else { return }
+            let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+            let htmlUrl = (obj["html_url"] as? String) ?? "https://github.com/nick353/ai-usage-notch/releases/latest"
+            DispatchQueue.main.async {
+                if latest.compare(current, options: .numeric) == .orderedDescending {
+                    if !silent {
+                        NSApp.activate(ignoringOtherApps: true)
+                        let a = NSAlert()
+                        a.messageText = L("新しいバージョン v\(latest) が利用可能です", "New version v\(latest) available")
+                        a.informativeText = L("現在: v\(current) → 最新: v\(latest)\nbrew upgrade --cask ai-usage-notch またはリリースページから更新できます。", "Current: v\(current) → Latest: v\(latest)\nUpdate via brew upgrade --cask ai-usage-notch or GitHub Releases.")
+                        a.addButton(withTitle: L("リリースを開く", "Open Release Page"))
+                        a.addButton(withTitle: L("閉じる", "Close"))
+                        if a.runModal() == .alertFirstButtonReturn, let u = URL(string: htmlUrl) {
+                            NSWorkspace.shared.open(u)
+                        }
+                    }
+                } else if !silent {
+                    NSApp.activate(ignoringOtherApps: true)
+                    let a = NSAlert()
+                    a.messageText = L("最新バージョンです (v\(current))", "You're up to date (v\(current))")
+                    a.informativeText = "AI Usage Notch"
+                    a.runModal()
+                }
+            }
+        }.resume()
     }
 
     @objc private func toggleMenuBarIcon() {
@@ -850,6 +1120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 present: true,
                 sub_ended: false,
                 custom: false,
+                active: false,
+                active_sessions: 0,
                 views: [UsageViewData(
                     key: "none",
                     slot: "week",

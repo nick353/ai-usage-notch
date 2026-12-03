@@ -1365,6 +1365,7 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
         )
         stale5 = is_stale and not five_reset_passed
         age5 = T(f"・{stale_str}の記録", f" · {stale_str}") if stale5 else ""
+        pace5 = compute_pace_note(five_used, five_resets, 5 * 3600, now)
         views.append({
             "key": "5h",
             "slot": "5h",
@@ -1374,8 +1375,9 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "center": f"{rem5}%",
             "status": rem_status(rem5),
             "stale": stale5,
+            "pace": pace5,
             "tip1": T(f"Claude{plan_tag}  5時間 残り {rem5}%{rst5}{age5}", f"Claude{plan_tag}  5h: {rem5}% left{rst5}{age5}"),
-            "tip2": T(f"5時間消費 {fmt_tokens(tok_5h)}", f"5h used {fmt_tokens(tok_5h)} tokens") + usd_note(aos['claude_5h_usd']) + (SEP + rec_str if rec_str else "") + CLICK,
+            "tip2": T(f"5時間消費 {fmt_tokens(tok_5h)}", f"5h used {fmt_tokens(tok_5h)} tokens") + usd_note(aos['claude_5h_usd']) + (SEP + pace5 if pace5 else "") + (SEP + rec_str if rec_str else "") + CLICK,
         })
     else:
         rem_w_note = T(f"週間 残り {max(0, 100 - week_used)}%", f"week {max(0, 100 - week_used)}% left") if week_used is not None else ""
@@ -1424,9 +1426,12 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             T(f"（{fmt_jst(week_resets)} に戻る）", f" (resets {fmt_jst(week_resets)})") if week_resets else ""
         )
         age_w = T(f"・{stale_str}の記録", f" · {stale_str}") if stale_w else ""
+        pace_w = compute_pace_note(week_used, week_resets, 7 * 86400, now)
         parts = [T(f"24時間 {fmt_tokens(tok_24h)}", f"24h {fmt_tokens(tok_24h)} tokens")]
         if aos["claude_24h_usd"] > 0:
             parts.append(T(f"目安 ${aos['claude_24h_usd']:.1f}", f"~${aos['claude_24h_usd']:.1f}"))
+        if pace_w:
+            parts.append(pace_w)
         if rec_str:
             parts.append(rec_str)
         views.append({
@@ -1438,6 +1443,7 @@ def collect_claude(now, aos, cache, cfg=None, force_probe=False, official_overri
             "center": f"{rem_w}%",
             "status": rem_status(rem_w),
             "stale": stale_w,
+            "pace": pace_w,
             "tip1": T(f"Claude{plan_tag}  週間 残り {rem_w}%{rst_w}{age_w}", f"Claude{plan_tag}  Week: {rem_w}% left{rst_w}{age_w}"),
             "tip2": SEP.join(parts) + CLICK,
         })
@@ -3832,6 +3838,96 @@ def _parse_skip_ids(argv):
     return out
 
 
+def compute_pace_note(percent, resets_at, window_sec, now):
+    """使用率とリセット残り時間から消費ペース（burn rate）と枯渇予測を返す。"""
+    if percent is None or resets_at is None or window_sec <= 0:
+        return None
+    rem = float(resets_at) - float(now)
+    if rem <= 60 or rem >= window_sec:
+        return None
+    elapsed = window_sec - rem
+    if elapsed < max(300.0, window_sec * 0.04):
+        return None
+    used_ratio = max(0.0, min(1.0, float(percent) / 100.0))
+    if used_ratio <= 0.05:
+        return None
+    elapsed_ratio = elapsed / float(window_sec)
+    pace = used_ratio / max(elapsed_ratio, 1e-4)
+    if pace >= 1.25:
+        est_total_sec = elapsed / used_ratio
+        runout_in = max(0.0, est_total_sec - elapsed)
+        early_sec = max(0.0, rem - runout_in)
+        if early_sec >= 3600:
+            early_str = f"~{int(round(early_sec / 3600.0))}h"
+        else:
+            early_str = f"~{max(1, int(round(early_sec / 60.0)))}m"
+        return T(f"消費ペース {pace:.1f}x（リセット{early_str}前に枯渇予測）", f"Pace {pace:.1f}x (runs out {early_str} early)")
+    if pace <= 0.85:
+        return T(f"ペース良好 ({pace:.1f}x)", f"On track ({pace:.1f}x)")
+    return T(f"ペース標準 ({pace:.1f}x)", f"Steady ({pace:.1f}x)")
+
+
+def _count_recent_files(patterns, cutoff_ts):
+    count = 0
+    for pat in patterns:
+        for path in glob.glob(pat, recursive=True):
+            try:
+                if os.path.getmtime(path) >= cutoff_ts:
+                    count += 1
+            except OSError:
+                continue
+    return count
+
+
+def detect_active_agents(now, window_sec=90):
+    """ローカルの最新セッションログ更新時刻から稼働中AIエージェント数を軽量検出する。"""
+    cutoff = float(now) - float(window_sec)
+    claude_n = _count_recent_files(
+        [os.path.join(HOME, ".claude", "projects", "*", "*.jsonl")],
+        cutoff,
+    )
+    codex_n = _count_recent_files(
+        [
+            os.path.join(HOME, ".codex", "sessions", "*.jsonl"),
+            os.path.join(HOME, ".codex", "sessions", "*", "*", "*", "*.jsonl"),
+        ],
+        cutoff,
+    )
+    gemini_n = _count_recent_files(
+        [
+            os.path.join(HOME, ".gemini", "tmp", "*", "chats", "session-*.json"),
+            os.path.join(HOME, ".gemini", "antigravity*", "brain", "*", ".system_generated", "logs", "transcript.jsonl"),
+        ],
+        cutoff,
+    )
+    return {
+        "claude": claude_n,
+        "codex": codex_n,
+        "gemini": gemini_n,
+    }
+
+
+def format_statusline(payload, slot=None):
+    """Claude Code statusLine / tmux / Starship 向けの1行サマリー文字列を返す。"""
+    target_slot = slot or payload.get("recommended_slot") or "week"
+    parts = []
+    for it in payload.get("items") or []:
+        if not it.get("present"):
+            continue
+        views = it.get("views") or []
+        chosen = next((v for v in views if (v.get("slot") or v.get("key")) == target_slot), None)
+        if chosen is None and views:
+            chosen = views[0]
+        if not chosen:
+            continue
+        val = chosen.get("center") or "--"
+        if val in ("--", "—") and chosen.get("percent") is None:
+            continue
+        pulse = "● " if it.get("active") else ""
+        parts.append(f"{pulse}{it.get('label', it.get('id'))} {val}")
+    return " · ".join(parts) if parts else "AI Usage: --"
+
+
 def main():
     now = time.time()
     cfg = load_config()
@@ -3987,8 +4083,18 @@ def main():
         "opencode": os.path.isfile(_opencode_db_path())
         or aos.get("go_30d", 0) > 0,
     }
+    active_counts = detect_active_agents(now)
     for it in items:
         it["present"] = bool(present.get(it["id"], True)) and it["id"] not in hide and it.get("label") not in hide
+        act_n = int(active_counts.get(it["id"], 0))
+        it["active"] = act_n > 0
+        it["active_sessions"] = act_n
+        if act_n > 0:
+            live_tag = T(f"稼働中({act_n})", f"Live ({act_n})")
+            for v in it.get("views") or []:
+                t1 = v.get("tip1") or it.get("label", "")
+                if live_tag not in t1:
+                    v["tip1"] = f"● {live_tag} · {t1}"
 
     # 表示中AIのうち実数値が一番多く埋まるスロットを自動推奨（同数なら week 優先、次に 5h）
     slot_scores = {"week": 0, "5h": 0, "extra": 0}
@@ -4005,8 +4111,18 @@ def main():
         "updated_at": int(now),
         "updated_str": fmt_jst(now),
         "recommended_slot": recommended_slot,
+        "active_agents": {k: v for k, v in active_counts.items() if v > 0},
         "items": items,
     }
+    if "--statusline" in sys.argv:
+        sl_slot = None
+        for i, a in enumerate(sys.argv[1:]):
+            if a == "--slot" and i + 2 < len(sys.argv):
+                sl_slot = sys.argv[i + 2]
+            elif a.startswith("--slot="):
+                sl_slot = a.split("=", 1)[1]
+        sys.stdout.write(format_statusline(out, slot=sl_slot) + "\n")
+        return
     json.dump(out, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
 

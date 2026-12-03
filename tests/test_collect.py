@@ -478,6 +478,42 @@ class TestCollectFixes(unittest.TestCase):
         self.assertEqual(vw["percent"], 62)
         self.assertIn("187/300", vw["tip1"])
 
+    def test_burn_rate_pace_note(self):
+        now = 1796117000.0
+        # 5h window: 2h elapsed (40%), 80% used -> 2.0x pace (runs out early)
+        note_fast = collect.compute_pace_note(80, now + 3 * 3600, 5 * 3600, now)
+        self.assertIsNotNone(note_fast)
+        self.assertIn("2.0x", note_fast)
+        # 5h window: 3h elapsed (60%), 30% used -> 0.5x pace (on track)
+        note_ok = collect.compute_pace_note(30, now + 2 * 3600, 5 * 3600, now)
+        self.assertIsNotNone(note_ok)
+        self.assertIn("0.5x", note_ok)
+
+    def test_detect_active_agents_and_statusline(self):
+        now = 1796117000.0
+        cdir = os.path.join(collect.HOME, ".claude", "projects", "demo")
+        os.makedirs(cdir, exist_ok=True)
+        jpath = os.path.join(cdir, "sess.jsonl")
+        with open(jpath, "w", encoding="utf-8") as f:
+            f.write("{}\n")
+        os.utime(jpath, (now - 10, now - 10))
+        act = collect.detect_active_agents(now, window_sec=90)
+        self.assertEqual(act["claude"], 1)
+
+        line = collect.format_statusline(
+            {
+                "recommended_slot": "week",
+                "items": [
+                    {"id": "claude", "label": "Claude", "present": True, "active": True, "views": [{"slot": "week", "percent": 72, "center": "72%"}]},
+                    {"id": "codex", "label": "Codex", "present": True, "active": False, "views": [{"slot": "week", "percent": 40, "center": "40%"}]},
+                    {"id": "cursor", "label": "Cursor", "present": False, "active": False, "views": [{"slot": "week", "percent": 10, "center": "10%"}]},
+                ],
+            }
+        )
+        self.assertIn("● Claude 72%", line)
+        self.assertIn("Codex 40%", line)
+        self.assertNotIn("Cursor", line)
+
 
 if __name__ == "__main__":
     unittest.main()

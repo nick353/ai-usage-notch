@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.0.0}"
+VERSION="${1:-1.1.0}"
 APP_NAME="AI Usage Notch"
 BIN_NAME="AIUsageNotch"
 BUNDLE_ID="com.nick353.ai-usage-notch"
@@ -21,13 +21,13 @@ echo "==> Compiling Universal Binary (arm64 + x86_64)..."
 swiftc -O -parse-as-library \
   -target arm64-apple-macosx13.0 \
   "$ROOT/macos/AIUsageNotchApp.swift" \
-  -framework AppKit -framework Foundation \
+  -framework AppKit -framework Foundation -framework ServiceManagement \
   -o "$BUILD_DIR/${BIN_NAME}-arm64"
 
 swiftc -O -parse-as-library \
   -target x86_64-apple-macosx13.0 \
   "$ROOT/macos/AIUsageNotchApp.swift" \
-  -framework AppKit -framework Foundation \
+  -framework AppKit -framework Foundation -framework ServiceManagement \
   -o "$BUILD_DIR/${BIN_NAME}-x86_64"
 
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/scripts"
@@ -113,8 +113,13 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> Ad-hoc code signing..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+if [ -n "${DEVELOPER_ID_IDENTITY:-}" ]; then
+  echo "==> Signing with Developer ID (Hardened Runtime)..."
+  codesign --force --deep --options runtime --timestamp --sign "$DEVELOPER_ID_IDENTITY" "$APP_BUNDLE"
+else
+  echo "==> Ad-hoc code signing (set DEVELOPER_ID_IDENTITY to sign & notarize)..."
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 
 if [ "${SKIP_DMG:-0}" != "1" ]; then
   echo "==> Creating DMG..."
@@ -124,6 +129,14 @@ if [ "${SKIP_DMG:-0}" != "1" ]; then
   cp -R "$APP_BUNDLE" "$STAGE/"
   ln -s /Applications "$STAGE/Applications"
   hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  if [ -n "${DEVELOPER_ID_IDENTITY:-}" ]; then
+    codesign --force --timestamp --sign "$DEVELOPER_ID_IDENTITY" "$DMG_PATH"
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+      echo "==> Submitting DMG for Apple notarization (profile: $NOTARY_PROFILE)..."
+      xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+      xcrun stapler staple "$DMG_PATH"
+    fi
+  fi
   shasum -a 256 "$DMG_PATH" > "$DMG_PATH.sha256"
   echo "==> Built: $DMG_PATH"
   cat "$DMG_PATH.sha256"

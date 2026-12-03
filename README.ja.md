@@ -2,16 +2,17 @@
 
 # AI Usage Notch
 
-**Claude・Codex・Gemini・Cursor・GitHub Copilot・OpenCode の残り枠を、画面の端の 6px ノッチから一瞬で確認。**
+**Claude・Codex・Gemini・Cursor・GitHub Copilot・OpenCode の残り枠と稼働中エージェントを、MacBook 物理ノッチ＆画面端ノッチで自動切替表示。**
 
-*メニューバーを一切汚さない。Hammerspoon 不要の単体 Mac アプリ（Apple Silicon / Intel 両対応）＆ Hammerspoon 版の 2 通りに対応。*
+*メニューバーを一切汚さない。消費ペース予測・ライブ稼働パルス・CLI ステータスライン同梱の単体 Mac アプリ（Apple Silicon / Intel 両対応）。*
 
+[![Website](https://img.shields.io/badge/Website-nick353.github.io-black?logo=githubpages)](https://nick353.github.io/ai-usage-notch/)
 [![CI](https://github.com/nick353/ai-usage-notch/actions/workflows/ci.yml/badge.svg)](https://github.com/nick353/ai-usage-notch/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/nick353/ai-usage-notch?label=download&color=brightgreen)](https://github.com/nick353/ai-usage-notch/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-13%2B%20Universal-black?logo=apple)](https://github.com/nick353/ai-usage-notch/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[English](README.md) | [日本語](README.ja.md)
+[公式サイト](https://nick353.github.io/ai-usage-notch/) | [English](README.md) | [日本語](README.ja.md)
 
 <br />
 
@@ -23,10 +24,11 @@
 
 ## 特徴
 
-- **邪魔にならない 6px エッジノッチ**：メニューバーのアイコンを増やさず、フルスクリーン画面の上でも端へカーソルを寄せたときだけスッと開きます。
-- **スマホの電池のように残り % を一目で把握**：緑＝余裕、橙＝残り少なめ、赤＝まもなく上限。
-- **主要 6 サービス＋自由なカスタム項目に対応**：Claude / Codex / Gemini（公式 Gemini CLI & Antigravity）/ Cursor / GitHub Copilot / OpenCode に対応し、入っていない AI は自動で隠れます。
-- **1 クリックで全 AI 一斉切替**：リングを押すと「5時間 → 週間 → 月間・クレジット・別枠」をまとめて切り替え（`Shift+クリック` で個別切替、`Option+クリック` で今すぐ更新）。
+- **物理ノッチ＋画面端ノッチの自動切替**：MacBook 本体画面では上部ノッチ下に横並び HUD、外部モニターでは画面左右端の 6px エッジノッチへ自動切替（メニューから固定も可能）。
+- **ライブ AI エージェント稼働パルス**：Claude Code / Codex / Gemini が実行中のときは緑のパルスドットが呼吸し、閉じた状態でも稼働状況が一目でわかります。
+- **消費ペース・枯渇予測（Burn-Rate ETA）**：現在の使用率と残り時間から「リセット前に枯渇するペースか」をツールチップで事前警告。
+- **CLI ステータスライン出力**：`python3 .../collect.py --statusline` で `● Claude 68% · Codex 84% · Gemini 32%` を 1 行出力（tmux / Starship / Claude Code `statusLine` 対応）。
+- **主要 6 サービス＋自由なカスタム項目に対応**：Claude / Codex / Gemini（公式 Gemini CLI & Antigravity）/ Cursor / GitHub Copilot / OpenCode に対応し、入っていない AI は自動で隠れます。ログイン時自動起動・アップデート通知つき。
 
 ---
 
@@ -41,9 +43,9 @@ brew install --cask nick353/tap/ai-usage-notch
 ```
 
 **または `.dmg` をダウンロード：**
-1. [GitHub Releases](https://github.com/nick353/ai-usage-notch/releases/latest) から **`AI-Usage-Notch-1.0.0-universal.dmg`** をダウンロード。
+1. [GitHub Releases](https://github.com/nick353/ai-usage-notch/releases/latest) から **`AI-Usage-Notch-1.1.0-universal.dmg`** をダウンロード。
 2. **AI Usage Notch.app** を **Applications** フォルダへドラッグして起動。
-3. マウスを画面の**右端**へ寄せるとノッチが開きます。
+3. MacBook では上部ノッチ下、外部ディスプレイでは画面の**右端**へマウスを寄せると開きます。
 
 > 初回起動時に「開発元を確認できないため開けません」と出た場合は、ターミナルで `xattr -cr "/Applications/AI Usage Notch.app"` を 1 回実行（または右クリック→開く）してください。
 
